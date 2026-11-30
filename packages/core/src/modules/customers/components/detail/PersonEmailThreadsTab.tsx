@@ -13,11 +13,13 @@ import {
 } from '@open-mercato/ui/backend/messages'
 import { apiCall } from '@open-mercato/ui/backend/utils/apiCall'
 import { useGuardedMutation } from '@open-mercato/ui/backend/injection/useGuardedMutation'
+import { useModuleEnabled } from '@open-mercato/ui/backend/modules/useModuleEnabled'
 import { useAppEvent } from '@open-mercato/ui/backend/injection/useAppEvent'
 import { flash } from '@open-mercato/ui/backend/FlashMessages'
 import { useT } from '@open-mercato/shared/lib/i18n/context'
 import {
   ComposeEmailDialog,
+  scheduledEmailFlashMessage,
   type ComposeEmailChannel,
   type ComposeEmailValues,
 } from './ComposeEmailDialog'
@@ -93,6 +95,7 @@ function readEventMessageId(event: unknown): string | null {
 
 export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmailThreadsTabProps) {
   const t = useT()
+  const channelsEnabled = useModuleEnabled('communication_channels')
   const [threads, setThreads] = React.useState<EmailThread[]>([])
   // Incremented after every thread fetch. The share control's visibility depends
   // on server state that lands asynchronously (the outbound email becomes a
@@ -153,6 +156,10 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
   )
 
   const loadChannels = React.useCallback(async () => {
+    if (channelsEnabled === false) {
+      setChannels([])
+      return
+    }
     try {
       const response = await apiCall<{ items?: unknown[] }>(
         '/api/communication_channels/me/channels',
@@ -169,11 +176,12 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
     } catch {
       setChannels([])
     }
-  }, [])
+  }, [channelsEnabled])
 
   // Poll every connected mailbox now (fetches new mail server-side). Inbound
   // ingest + CRM linking happen on workers, so callers should burst-poll after.
   const triggerSync = React.useCallback(async () => {
+    if (channelsEnabled === false) return
     await Promise.allSettled(
       channelsRef.current.map((channel) => {
         const channelId = (channel as { id?: string }).id
@@ -184,7 +192,7 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
         )
       }),
     )
-  }, [])
+  }, [channelsEnabled])
 
   const startBurst = React.useCallback(() => {
     if (burstTimer.current) clearInterval(burstTimer.current)
@@ -240,9 +248,9 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
   // Wrap the send through the mutation guard so record-lock/conflict handling and
   // retry flows run; shared by the initial send and the failure-retry path.
   const sendEmail = React.useCallback(
-    async (values: ComposeEmailValues): Promise<{ messageId: string | null; threadId: string | null }> => {
+    async (values: ComposeEmailValues): Promise<{ messageId: string | null; threadId: string | null; scheduledAt: string | null }> => {
       const operation = async () => {
-        const response = await apiCall<{ messageId?: string; threadId?: string }>(
+        const response = await apiCall<{ messageId?: string; threadId?: string; scheduledAt?: string }>(
           `/api/customers/people/${encodeURIComponent(personId)}/emails`,
           {
             method: 'POST',
@@ -257,6 +265,7 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
         return {
           messageId: response.result?.messageId ?? null,
           threadId: response.result?.threadId ?? null,
+          scheduledAt: response.result?.scheduledAt ?? null,
         }
       }
       const result = await runMutation({
@@ -269,7 +278,7 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
         },
         mutationPayload: values as unknown as Record<string, unknown>,
       })
-      return result ?? { messageId: null, threadId: null }
+      return result ?? { messageId: null, threadId: null, scheduledAt: null }
     },
     [personId, runMutation, retryLastMutation, t],
   )
@@ -363,7 +372,11 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
 
   const onSend = React.useCallback(
     async (values: ComposeEmailValues) => {
-      const { messageId, threadId } = await sendEmail(values)
+      const { messageId, threadId, scheduledAt } = await sendEmail(values)
+      if (scheduledAt) {
+        flash(scheduledEmailFlashMessage(t, scheduledAt), 'success')
+        return { messageId }
+      }
       flash(t('customers.email.compose.sent', 'Email sent'), 'success')
       // Show the message immediately in a "sending" state. It reconciles to
       // "sent" (or "failed" + Retry) via the delivery events above, and is
@@ -423,9 +436,9 @@ export function PersonEmailThreadsTab({ personId, defaultRecipient }: PersonEmai
     [threads, optimistic],
   )
 
-  const canCompose = channels.length > 0
+  const canCompose = channelsEnabled !== false && channels.length > 0
 
-  const composeDisabledHint = (
+  const composeDisabledHint = channelsEnabled === false ? undefined : (
     <Button asChild variant="outline" size="sm" className="gap-2">
       <Link href="/backend/profile/communication-channels">
         <Mail className="h-4 w-4" />

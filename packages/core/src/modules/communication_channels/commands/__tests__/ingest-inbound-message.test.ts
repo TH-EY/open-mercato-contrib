@@ -341,6 +341,12 @@ describe('ingestInboundMessageCommand — concurrent-insert race (M3)', () => {
       .mockResolvedValueOnce({ id: 'ch-1', isActive: true, providerKey: 'gmail', channelType: 'email', userId: 'u-1' } as never) // channel
       .mockResolvedValueOnce(null as never) // conversation → create
       .mockResolvedValueOnce(null as never) // mapping → create
+      .mockResolvedValueOnce({
+        id: 'ext-row-winner',
+        conversationId: 'conv-row-1',
+        direction: 'inbound',
+        organizationId: '550e8400-e29b-41d4-a716-446655440030',
+      } as never) // re-read after the 23505 → the winner's row
       .mockResolvedValue(null as never) // any further lookups
 
     const dupErr = Object.assign(
@@ -375,6 +381,8 @@ describe('ingestInboundMessageCommand — concurrent-insert race (M3)', () => {
 
     const result = await ingestInboundMessageCommand.execute(input as never, ctx)
     expect(result.status).toBe('duplicate')
+    expect(result.conversationId).toBe('conv-row-1')
+    expect(result.existingDirection).toBe('inbound')
   })
 })
 describe('ingestInboundMessageCommand — non-email sender identity (#4975)', () => {
@@ -1144,6 +1152,106 @@ describe('ingestInboundMessageCommand — HTML body normalization', () => {
       data.externalMessageId === 'ext-html-1' && data.direction === 'inbound'
     ))
     expect(externalMessageCreate?.[1].providerTimestamp).toBeNull()
+  })
+})
+
+describe('ingestInboundMessageCommand — extra inbound To/CC participants', () => {
+  function makeCtx() {
+    const em: any = {
+      create: jest.fn((_entity: unknown, data: Record<string, any>) => ({ ...data })),
+      persist: jest.fn(),
+      flush: jest.fn().mockResolvedValue(undefined),
+      getConnection: () => ({ execute: jest.fn().mockResolvedValue([]) }),
+    }
+    em.fork = () => em
+    const commandBus = {
+      execute: jest.fn(async () => ({ result: { id: 'msg-1', threadId: 'thread-1' } })),
+    }
+    return {
+      ctx: {
+        container: {
+          resolve: (name: string) => {
+            if (name === 'em') return em
+            if (name === 'channelAdapterRegistry') return { get: () => ({ providerKey: 'imap', capabilities: {} }) }
+            if (name === 'commandBus') return commandBus
+            return null
+          },
+        },
+      } as any,
+      commandBus,
+    }
+  }
+
+  function primeLookups() {
+    mockIngestFindOne.mockReset()
+    mockIngestFindOne
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({
+        id: 'ch-1',
+        isActive: true,
+        providerKey: 'imap',
+        channelType: 'email',
+        userId: 'u-1',
+        externalIdentifier: 'Mailbox@Company.com',
+      } as never)
+      .mockResolvedValue(null as never)
+  }
+
+  function makeInput(channelPayload: Record<string, unknown>): IngestInboundMessageInput {
+    return {
+      channelId: '550e8400-e29b-41d4-a716-446655440040',
+      providerKey: 'imap',
+      channelType: 'email',
+      scope: {
+        tenantId: '550e8400-e29b-41d4-a716-446655440020',
+        organizationId: '550e8400-e29b-41d4-a716-446655440030',
+      },
+      message: {
+        externalMessageId: 'ext-cc-1',
+        externalConversationId: 'conv-1',
+        senderIdentifier: 'jane@example.com',
+        body: 'Hello',
+        bodyFormat: 'text',
+        timestamp: new Date(),
+        channelPayload,
+        channelContentType: 'email/mime',
+        channelMetadata: {},
+      },
+    } as IngestInboundMessageInput
+  }
+
+  function composedInput(commandBus: { execute: jest.Mock }) {
+    const call = commandBus.execute.mock.calls.find(([commandId]) => commandId === 'messages.messages.compose')
+    expect(call).toBeDefined()
+    return (call as unknown[])[1] as { input: Record<string, unknown> }
+  }
+
+  it('passes extra To/CC as participants, excluding the sender and the channel mailbox', async () => {
+    primeLookups()
+    const { ctx, commandBus } = makeCtx()
+
+    await ingestInboundMessageCommand.execute(makeInput({
+      from: { address: 'jane@example.com', name: 'Jane' },
+      to: [{ address: 'mailbox@company.com', name: 'Support' }, { address: 'peer@example.com', name: 'Peer' }],
+      cc: [{ address: 'cc@example.com', name: '' }, { address: 'JANE@example.com', name: 'Jane' }],
+    }), ctx)
+
+    const { input } = composedInput(commandBus)
+    expect(input.externalParticipants).toEqual([
+      { email: 'peer@example.com', role: 'to', name: 'Peer' },
+      { email: 'cc@example.com', role: 'cc' },
+    ])
+  })
+
+  it('omits externalParticipants when the mail has no extra addressees', async () => {
+    primeLookups()
+    const { ctx, commandBus } = makeCtx()
+
+    await ingestInboundMessageCommand.execute(makeInput({
+      to: [{ address: 'mailbox@company.com', name: '' }],
+    }), ctx)
+
+    expect(composedInput(commandBus).input).not.toHaveProperty('externalParticipants')
   })
 })
 

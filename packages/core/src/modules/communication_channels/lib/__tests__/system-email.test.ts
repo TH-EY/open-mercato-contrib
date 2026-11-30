@@ -1,12 +1,18 @@
 import React from 'react'
+import { asValue, createContainer } from 'awilix'
 import { isSystemEmailTransportConfigured, sendSystemEmail } from '../system-email'
 import type { ChannelAdapter } from '../adapter'
 import { registerSystemEmailProviderConfigResolver } from '../system-email-provider-config'
 
+const enqueueSystemEmailDeliveryMock = jest.fn(async () => 'delivery-1')
+jest.mock('../system-email-queue', () => ({
+  enqueueSystemEmailDelivery: (...args: unknown[]) => enqueueSystemEmailDeliveryMock(...args),
+}))
+
 type ContainerOptions = {
   fork: Record<string, unknown>
   sendMessage: jest.Mock
-  credentials: Record<string, unknown> | null
+  credentials?: Record<string, unknown> | null
   convertOutbound?: jest.Mock
 }
 
@@ -25,16 +31,17 @@ function buildContainer({ fork, sendMessage, credentials, convertOutbound }: Con
     getStatus: jest.fn(),
   } satisfies ChannelAdapter
 
-  return {
-    resolve(name: string) {
-      if (name === 'em') return { fork: () => fork }
-      if (name === 'channelAdapterRegistry') return { get: () => adapter }
-      if (name === 'integrationCredentialsService') {
-        return { resolve: jest.fn().mockResolvedValue(credentials) }
-      }
-      throw new Error(`[internal] unexpected dependency ${name}`)
-    },
+  const container = createContainer()
+  container.register({
+    em: asValue({ fork: () => fork }),
+    channelAdapterRegistry: asValue({ get: () => adapter }),
+  })
+  if (credentials !== undefined) {
+    container.register({
+      integrationCredentialsService: asValue({ resolve: jest.fn().mockResolvedValue(credentials) }),
+    })
   }
+  return container
 }
 
 describe('sendSystemEmail', () => {
@@ -156,10 +163,13 @@ describe('sendSystemEmail', () => {
   })
 
   describe('upgrade path (issue #5010)', () => {
-    it('sends through environment credentials when an existing tenant has no channel row', async () => {
+    it.each([
+      { reason: 'the credential store is empty', credentials: null },
+      { reason: 'integrations is disabled', credentials: undefined },
+    ])('uses environment credentials when the tenant has no channel and $reason', async ({ credentials }) => {
       const findOne = jest.fn().mockResolvedValue(null)
       const sendMessage = jest.fn().mockResolvedValue({ externalMessageId: 'email-1', status: 'sent' })
-      const container = buildContainer({ fork: { findOne }, sendMessage, credentials: null })
+      const container = buildContainer({ fork: { findOne }, sendMessage, credentials })
 
       await sendSystemEmail(container as never, {
         to: 'user@example.com',
@@ -304,7 +314,10 @@ describe('sendSystemEmail', () => {
       }))
     })
 
-    it('still fails closed when a configured channel is missing its credentials', async () => {
+    it.each([
+      { reason: 'the credential store is empty', credentials: null },
+      { reason: 'integrations is disabled', credentials: undefined },
+    ])('fails closed when the tenant has a channel and $reason', async ({ credentials }) => {
       const channel = {
         providerKey: 'test-email',
         channelType: 'email',
@@ -312,10 +325,11 @@ describe('sendSystemEmail', () => {
         isActive: true,
         status: 'connected',
       }
+      const sendMessage = jest.fn()
       const container = buildContainer({
         fork: { findOne: jest.fn().mockResolvedValue(channel) },
-        sendMessage: jest.fn(),
-        credentials: null,
+        sendMessage,
+        credentials,
       })
 
       await expect(sendSystemEmail(container as never, {
@@ -326,6 +340,7 @@ describe('sendSystemEmail', () => {
         tenantId: 'tenant-1',
         organizationId: 'org-1',
       })).rejects.toThrow('SYSTEM_EMAIL_CREDENTIALS_NOT_CONFIGURED')
+      expect(sendMessage).not.toHaveBeenCalled()
     })
   })
 
@@ -492,6 +507,154 @@ describe('sendSystemEmail', () => {
         organizationId: 'org-1',
       })).rejects.toThrow('SYSTEM_EMAIL_CHANNEL_UNAVAILABLE')
       expect(sendMessage).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('multiple recipients', () => {
+    const payload = {
+      to: 'a@example.com',
+      recipients: ['a@example.com', 'b@example.com'],
+      subject: 'Hello',
+      from: 'from@example.com',
+      text: 'Hello',
+    }
+
+    it('passes every recipient to the adapter and reports all accepted', async () => {
+      const convertOutbound = jest.fn().mockResolvedValue({ content: { text: 'Hello', bodyFormat: 'text' }, metadata: {} })
+      const sendMessage = jest.fn().mockResolvedValue({ externalMessageId: 'email-1', status: 'sent' })
+      const container = buildContainer({ fork: {}, sendMessage, credentials: null, convertOutbound })
+
+      await expect(sendSystemEmail(container as never, payload)).resolves.toEqual({
+        accepted: ['a@example.com', 'b@example.com'],
+        rejected: [],
+      })
+      expect(convertOutbound).toHaveBeenCalledWith(expect.objectContaining({
+        channelMetadata: expect.objectContaining({ to: ['a@example.com', 'b@example.com'] }),
+      }))
+    })
+
+    it('returns the accepted and rejected split on a partial rejection', async () => {
+      const sendMessage = jest.fn().mockResolvedValue({
+        externalMessageId: 'email-1',
+        status: 'failed',
+        error: 'SMTP_SEND_PARTIALLY_REJECTED: relay rejected B@example.com',
+        metadata: { accepted: ['a@example.com'], rejected: ['B@example.com'] },
+      })
+      const container = buildContainer({ fork: {}, sendMessage, credentials: null })
+
+      await expect(sendSystemEmail(container as never, payload)).resolves.toEqual({
+        accepted: ['a@example.com'],
+        rejected: [{ address: 'b@example.com', error: 'SMTP_SEND_PARTIALLY_REJECTED: relay rejected B@example.com' }],
+      })
+    })
+
+    it('still throws when the adapter accepted nobody', async () => {
+      const sendMessage = jest.fn().mockResolvedValue({
+        externalMessageId: '',
+        status: 'failed',
+        error: 'SMTP_SEND_FAILED: down',
+      })
+      const container = buildContainer({ fork: {}, sendMessage, credentials: null })
+
+      await expect(sendSystemEmail(container as never, payload)).rejects.toThrow('SMTP_SEND_FAILED: down')
+    })
+
+    it('tells the caller whether a failed send can be retried', async () => {
+      const retryAt = new Date('2026-11-20T10:00:00Z')
+      const rateLimited = jest.fn().mockResolvedValue({
+        externalMessageId: '',
+        status: 'failed',
+        error: 'Too many requests',
+        retryAt,
+      })
+      await expect(sendSystemEmail(buildContainer({ fork: {}, sendMessage: rateLimited, credentials: null }) as never, payload))
+        .rejects.toMatchObject({ transient: true, retryAt })
+
+      const rejected = jest.fn().mockResolvedValue({ externalMessageId: '', status: 'failed', error: 'SMTP_SEND_FAILED: 550 5.1.1 unknown' })
+      await expect(sendSystemEmail(buildContainer({ fork: {}, sendMessage: rejected, credentials: null }) as never, payload))
+        .rejects.toMatchObject({ transient: false })
+
+      const network = jest.fn().mockRejectedValue(new Error('connect ECONNRESET'))
+      await expect(sendSystemEmail(buildContainer({ fork: {}, sendMessage: network, credentials: null }) as never, payload))
+        .rejects.toMatchObject({ transient: true, message: 'connect ECONNRESET' })
+    })
+  })
+
+  describe('queued delivery mode', () => {
+    beforeEach(() => {
+      enqueueSystemEmailDeliveryMock.mockClear()
+    })
+
+    it('renders the body and enqueues instead of sending when queued mode is on', async () => {
+      process.env.OM_SYSTEM_EMAIL_DELIVERY = 'queued'
+      const sendMessage = jest.fn()
+      const container = buildContainer({ fork: {}, sendMessage, credentials: null })
+
+      await sendSystemEmail(container as never, {
+        to: 'user@example.com',
+        subject: 'Hello',
+        from: 'from@example.com',
+        react: React.createElement('div', null, 'Hello'),
+        tenantId: 'tenant-1',
+        organizationId: 'org-1',
+      })
+
+      expect(sendMessage).not.toHaveBeenCalled()
+      expect(enqueueSystemEmailDeliveryMock).toHaveBeenCalledWith(
+        container,
+        expect.objectContaining({ to: 'user@example.com', tenantId: 'tenant-1' }),
+        expect.objectContaining({ bodyFormat: 'html', html: expect.stringContaining('<div>Hello</div>') }),
+      )
+    })
+
+    it('keeps a per-call sync override synchronous', async () => {
+      process.env.OM_SYSTEM_EMAIL_DELIVERY = 'queued'
+      const sendMessage = jest.fn().mockResolvedValue({ externalMessageId: 'email-1', status: 'sent' })
+      const container = buildContainer({ fork: { findOne: jest.fn().mockResolvedValue(null) }, sendMessage, credentials: null })
+
+      await sendSystemEmail(container as never, {
+        to: 'user@example.com',
+        subject: 'Hello',
+        from: 'from@example.com',
+        text: 'Hello',
+        tenantId: 'tenant-1',
+        organizationId: 'org-1',
+        delivery: 'sync',
+      })
+
+      expect(enqueueSystemEmailDeliveryMock).not.toHaveBeenCalled()
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+    })
+
+    it('reports a queued send as accepted for its recipient', async () => {
+      process.env.OM_SYSTEM_EMAIL_DELIVERY = 'queued'
+      const container = buildContainer({ fork: {}, sendMessage: jest.fn(), credentials: null })
+
+      await expect(sendSystemEmail(container as never, {
+        to: 'user@example.com',
+        subject: 'Hello',
+        from: 'from@example.com',
+        text: 'Hello',
+        tenantId: 'tenant-1',
+      })).resolves.toEqual({ accepted: ['user@example.com'], rejected: [] })
+    })
+
+    it('delivers a joint multi-recipient send synchronously even in queued mode', async () => {
+      process.env.OM_SYSTEM_EMAIL_DELIVERY = 'queued'
+      const sendMessage = jest.fn().mockResolvedValue({ externalMessageId: 'email-1', status: 'sent' })
+      const container = buildContainer({ fork: { findOne: jest.fn().mockResolvedValue(null) }, sendMessage, credentials: null })
+
+      await expect(sendSystemEmail(container as never, {
+        to: 'a@example.com',
+        recipients: ['a@example.com', 'b@example.com'],
+        subject: 'Hello',
+        from: 'from@example.com',
+        text: 'Hello',
+        tenantId: 'tenant-1',
+        organizationId: 'org-1',
+      })).resolves.toEqual({ accepted: ['a@example.com', 'b@example.com'], rejected: [] })
+      expect(enqueueSystemEmailDeliveryMock).not.toHaveBeenCalled()
+      expect(sendMessage).toHaveBeenCalledTimes(1)
     })
   })
 

@@ -1,4 +1,5 @@
-import { Message, MessageRecipient } from '@open-mercato/core/modules/messages/data/entities'
+import { Message, MessageExternalParticipant, MessageRecipient } from '@open-mercato/core/modules/messages/data/entities'
+import { linkAttachmentsToMessage } from '@open-mercato/core/modules/messages/lib/attachments'
 
 type RegisteredCommand = {
   id: string
@@ -63,6 +64,7 @@ function createDraftMessage(overrides: Partial<Message> = {}) {
     status: 'draft',
     isDraft: true,
     sentAt: null,
+    updatedAt: new Date('2026-11-21T10:00:00Z'),
     sendViaEmail: false,
     tenantId,
     organizationId,
@@ -81,6 +83,7 @@ function createHarness(messageOverrides: Partial<Message> = {}, recipients: Arra
     find: jest.fn(async () => []),
     findOne: jest.fn(async () => null),
     nativeDelete: jest.fn(async () => {}),
+    nativeUpdate: jest.fn(async () => 0),
     create: jest.fn((_entity: unknown, data: Record<string, unknown>) => ({ ...data })),
     persist: jest.fn(),
     begin: jest.fn(async () => {}),
@@ -91,6 +94,8 @@ function createHarness(messageOverrides: Partial<Message> = {}, recipients: Arra
     resolve: jest.fn((name: string) => {
       if (name === 'em') return { fork: () => emFork }
       if (name === 'eventBus') return eventBus
+      if (name === 'rbacService') return { userHasAllFeatures: async () => true }
+      if (name === 'communicationChannelsResolveChannelThreadAccess') return undefined
       throw new Error(`Unknown dependency: ${name}`)
     }),
   }
@@ -218,6 +223,19 @@ describe('messages.messages.update_draft command send transition', () => {
     )
   })
 
+  it('links attachments with the acting principal so owner access policies apply', async () => {
+    const { command, ctx } = createHarness({}, [
+      { recipientUserId, recipientType: 'to', deletedAt: null },
+    ])
+    const attachmentId = '66666666-6666-4666-8666-666666666666'
+
+    await command.execute(updateInput({ attachmentIds: [attachmentId] }), ctx)
+
+    expect(linkAttachmentsToMessage).toHaveBeenCalledWith(
+      expect.anything(), messageId, [attachmentId], organizationId, tenantId, { auth: ctx.auth, container: ctx.container },
+    )
+  })
+
   it('rejects an external draft send before mutation when the budget rejects it', async () => {
     const { command, emFork, ctx } = createHarness({
       visibility: 'public',
@@ -254,6 +272,49 @@ describe('messages.messages.update_draft command send transition', () => {
     expect(emFork.commit).not.toHaveBeenCalled()
     expect(eventBus.emitEvent).not.toHaveBeenCalled()
     expect(emitMessagesEventMock).not.toHaveBeenCalled()
+  })
+
+  it('replaces the draft "to" participants and keeps copies when the addressees change', async () => {
+    const { command, draft, emFork, ctx } = createHarness({ visibility: 'public' })
+
+    await command.execute(
+      updateInput({ isDraft: undefined, externalEmails: ['a@example.com', 'b@example.com'], sendSeparately: true }),
+      ctx,
+    )
+
+    expect(draft.externalEmail).toBe('a@example.com')
+    expect(draft.emailSendSeparately).toBe(true)
+    expect(emFork.nativeDelete).toHaveBeenCalledWith(MessageExternalParticipant, { messageId, tenantId, organizationId, role: 'to' })
+    expect(emFork.nativeDelete).not.toHaveBeenCalledWith(MessageExternalParticipant, { messageId, tenantId, organizationId })
+    const created = emFork.create.mock.calls
+      .filter(([entity]) => entity === MessageExternalParticipant)
+      .map(([, data]) => data)
+    expect(created).toEqual([
+      expect.objectContaining({ messageId, role: 'to', email: 'a@example.com', deliveryStatus: null }),
+      expect.objectContaining({ messageId, role: 'to', email: 'b@example.com', deliveryStatus: null }),
+    ])
+    expect(emFork.nativeUpdate).not.toHaveBeenCalled()
+    expect(emFork.nativeDelete.mock.invocationCallOrder[0]).toBeLessThan(emFork.create.mock.invocationCallOrder[0])
+  })
+
+  it('keeps the participant set when the addressees are not part of the update', async () => {
+    const { command, emFork, ctx } = createHarness({ visibility: 'public' })
+
+    await command.execute(updateInput({ isDraft: undefined, subject: 'Changed' }), ctx)
+
+    expect(emFork.nativeDelete).not.toHaveBeenCalledWith(MessageExternalParticipant, expect.anything())
+  })
+
+  it('marks the draft participants pending when the draft is sent', async () => {
+    const { command, emFork, ctx } = createHarness({ visibility: 'public', externalEmail: 'a@example.com' })
+
+    await command.execute(updateInput(), ctx)
+
+    expect(emFork.nativeUpdate).toHaveBeenCalledWith(
+      MessageExternalParticipant,
+      { messageId, tenantId, organizationId, deliveryStatus: null },
+      { deliveryStatus: 'pending' },
+    )
   })
 
   it('purges removed draft attachments inside the transaction and queues search cleanup after commit', async () => {

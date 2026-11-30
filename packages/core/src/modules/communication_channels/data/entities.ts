@@ -167,6 +167,15 @@ export class CommunicationChannel {
   lastPolledAt?: Date | null
 
   /**
+   * When a connect last created, healed or adopted this row (`createConnectedChannelRow`).
+   * Delete undo compares it with `deleted_at` to tell a reconnect that reused an
+   * older row from a row that only lived next to the deleted one. NULL on rows
+   * last connected before the column existed; `created_at` stands in for them.
+   */
+  @Property({ name: 'connected_at', type: Date, nullable: true })
+  connectedAt?: Date | null
+
+  /**
    * Per-channel lifecycle status. See {@link CommunicationChannelStatus}.
    * Migration sets `status = 'connected'` for all existing active channels (default value).
    */
@@ -296,9 +305,18 @@ export class ExternalMessage {
 @Index({ name: 'message_channel_links_message_idx', properties: ['messageId'] })
 @Index({ name: 'message_channel_links_ext_conv_idx', properties: ['externalConversationId'] })
 @Index({ name: 'message_channel_links_ext_msg_idx', properties: ['externalMessageId'] })
-@Unique({ name: 'message_channel_links_message_uq', properties: ['messageId'] })
+@Index({
+  name: 'message_channel_links_message_joint_uq',
+  expression:
+    'create unique index "message_channel_links_message_joint_uq" on "message_channel_links" ("message_id") where "external_participant_id" is null',
+})
+@Index({
+  name: 'message_channel_links_message_participant_uq',
+  expression:
+    'create unique index "message_channel_links_message_participant_uq" on "message_channel_links" ("message_id", "external_participant_id") where "external_participant_id" is not null',
+})
 export class MessageChannelLink {
-  [OptionalProps]?: 'createdAt' | 'deliveryStatus' | 'externalMessageId' | 'channelPayload' | 'channelContentType' | 'interactiveState' | 'channelMetadata' | 'organizationId'
+  [OptionalProps]?: 'createdAt' | 'deliveryStatus' | 'externalMessageId' | 'channelPayload' | 'channelContentType' | 'interactiveState' | 'channelMetadata' | 'organizationId' | 'externalParticipantId'
 
   @PrimaryKey({ type: 'uuid', defaultRaw: 'gen_random_uuid()' })
   id!: string
@@ -313,6 +331,10 @@ export class MessageChannelLink {
 
   @Property({ name: 'external_message_id', type: 'uuid', nullable: true })
   externalMessageId?: string | null
+
+  /** Logical link to messages.message_external_participant.id (cross-module, no DB FK). Set for a "send separately" delivery; NULL for a joint send. */
+  @Property({ name: 'external_participant_id', type: 'uuid', nullable: true })
+  externalParticipantId?: string | null
 
   @Property({ name: 'provider_key', type: 'text' })
   providerKey!: string
@@ -574,4 +596,91 @@ export class ChannelIngestDeadLetter {
 
   @Property({ name: 'created_at', type: Date, onCreate: () => new Date() })
   createdAt: Date = new Date()
+}
+
+// ── SystemEmailDelivery ───────────────────────────────────────
+
+export type SystemEmailDeliveryStatus = 'pending' | 'sent' | 'failed'
+
+/**
+ * A system email accepted in `OM_SYSTEM_EMAIL_DELIVERY=queued` mode. The queue job carries only this
+ * row's id, so one-time links in the rendered body never reach the queue backend. Content columns are
+ * encrypted at rest (`encryption.ts`) and purged once the row reaches `sent` or `failed`.
+ *
+ * See `.ai/specs/2026-10-29-queued-system-email-delivery.md`.
+ */
+@Entity({ tableName: 'system_email_deliveries' })
+@Index({ name: 'system_email_deliveries_status_idx', properties: ['tenantId', 'status', 'createdAt'] })
+export class SystemEmailDelivery {
+  [OptionalProps]?:
+    | 'createdAt'
+    | 'updatedAt'
+    | 'organizationId'
+    | 'status'
+    | 'attempts'
+    | 'recipient'
+    | 'subject'
+    | 'htmlBody'
+    | 'textBody'
+    | 'attachments'
+    | 'replyTo'
+    | 'fromIsInstanceDefault'
+    | 'providerKey'
+    | 'lastError'
+    | 'sentAt'
+
+  @PrimaryKey({ type: 'uuid', defaultRaw: 'gen_random_uuid()' })
+  id!: string
+
+  @Property({ name: 'tenant_id', type: 'uuid' })
+  tenantId!: string
+
+  @Property({ name: 'organization_id', type: 'uuid', nullable: true })
+  organizationId?: string | null
+
+  @Property({ name: 'status', type: 'text', default: 'pending' })
+  status: SystemEmailDeliveryStatus = 'pending'
+
+  @Property({ name: 'attempts', type: 'int', default: 0 })
+  attempts: number = 0
+
+  @Property({ name: 'recipient', type: 'text', nullable: true })
+  recipient?: string | null
+
+  @Property({ name: 'subject', type: 'text', nullable: true })
+  subject?: string | null
+
+  @Property({ name: 'html_body', type: 'text', nullable: true })
+  htmlBody?: string | null
+
+  @Property({ name: 'text_body', type: 'text', nullable: true })
+  textBody?: string | null
+
+  /** JSON-serialized `EmailAttachment[]`; stored as text so the whole value is encrypted. */
+  @Property({ name: 'attachments', type: 'text', nullable: true })
+  attachments?: string | null
+
+  @Property({ name: 'from_address', type: 'text' })
+  fromAddress!: string
+
+  @Property({ name: 'from_is_instance_default', type: 'boolean', default: false })
+  fromIsInstanceDefault: boolean = false
+
+  @Property({ name: 'reply_to', type: 'text', nullable: true })
+  replyTo?: string | null
+
+  @Property({ name: 'provider_key', type: 'text', nullable: true })
+  providerKey?: string | null
+
+  @Property({ name: 'last_error', type: 'text', nullable: true })
+  lastError?: string | null
+
+  @Property({ name: 'sent_at', type: Date, nullable: true })
+  sentAt?: Date | null
+
+  @Property({ name: 'created_at', type: Date, onCreate: () => new Date() })
+  createdAt: Date = new Date()
+
+  @Property({ name: 'updated_at', type: Date, onUpdate: () => new Date() })
+  updatedAt: Date = new Date()
 }

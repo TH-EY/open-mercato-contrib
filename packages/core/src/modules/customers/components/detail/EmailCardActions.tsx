@@ -6,12 +6,14 @@ import { Lock, Users } from 'lucide-react'
 import { EmailReplyForwardActions } from './EmailReplyForwardActions'
 import {
   ComposeEmailDialog,
+  scheduledEmailFlashMessage,
   type ComposeEmailChannel,
   type ComposeEmailValues,
 } from './ComposeEmailDialog'
 import { IconButton } from '@open-mercato/ui/primitives/icon-button'
 import { apiCall } from '@open-mercato/ui/backend/utils/apiCall'
 import { useGuardedMutation } from '@open-mercato/ui/backend/injection/useGuardedMutation'
+import { useModuleEnabled } from '@open-mercato/ui/backend/modules/useModuleEnabled'
 import { useAppEvent } from '@open-mercato/ui/backend/injection/useAppEvent'
 import { flash } from '@open-mercato/ui/backend/FlashMessages'
 import { useT } from '@open-mercato/shared/lib/i18n/context'
@@ -49,6 +51,7 @@ const PERSON_EMAIL_CARD_ACTIONS_CONTEXT_ID = 'customers-person-email-card-action
  */
 export function EmailCardActions({ data }: EmailCardActionsProps) {
   const t = useT()
+  const channelsEnabled = useModuleEnabled('communication_channels')
   const router = useRouter()
   const { runMutation, retryLastMutation } = useGuardedMutation<{
     formId: string
@@ -68,6 +71,10 @@ export function EmailCardActions({ data }: EmailCardActionsProps) {
   const [channels, setChannels] = React.useState<ComposeEmailChannel[] | null>(null)
 
   React.useEffect(() => {
+    if (channelsEnabled === false) {
+      setChannels([])
+      return
+    }
     let cancelled = false
     apiCall<{ items?: unknown[] }>('/api/communication_channels/me/channels', {
       method: 'GET',
@@ -91,7 +98,7 @@ export function EmailCardActions({ data }: EmailCardActionsProps) {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [channelsEnabled])
 
   const refreshTimeline = React.useCallback(() => {
     router.refresh()
@@ -130,7 +137,7 @@ export function EmailCardActions({ data }: EmailCardActionsProps) {
 
   const onSend = async (values: ComposeEmailValues): Promise<{ messageId: string | null }> => {
     const operation = async () => {
-      const response = await apiCall<{ messageId?: string }>(
+      const response = await apiCall<{ messageId?: string; scheduledAt?: string }>(
         `/api/customers/people/${encodeURIComponent(personId)}/emails`,
         {
           method: 'POST',
@@ -142,9 +149,9 @@ export function EmailCardActions({ data }: EmailCardActionsProps) {
         const err = response.result as { error?: string } | null
         throw new Error(err?.error ?? t('customers.email.errors.sendFailed', 'Send failed'))
       }
-      return response.result?.messageId ?? null
+      return { messageId: response.result?.messageId ?? null, scheduledAt: response.result?.scheduledAt ?? null }
     }
-    const messageId = await runMutation({
+    const result = await runMutation({
       operation,
       context: {
         formId: PERSON_EMAIL_CARD_ACTIONS_CONTEXT_ID,
@@ -154,8 +161,13 @@ export function EmailCardActions({ data }: EmailCardActionsProps) {
       },
       mutationPayload: values as unknown as Record<string, unknown>,
     })
-    flash(t('customers.email.compose.sent', 'Email sent'), 'success')
-    return { messageId }
+    flash(
+      result?.scheduledAt
+        ? scheduledEmailFlashMessage(t, result.scheduledAt)
+        : t('customers.email.compose.sent', 'Email sent'),
+      'success',
+    )
+    return { messageId: result?.messageId ?? null }
   }
 
   const noChannels = channels.length === 0
