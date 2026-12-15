@@ -1,0 +1,789 @@
+name: Chromium and contiguous shard verification
+on:
+  push:
+    branches:
+      - ci-bench/wave-1-verify
+permissions:
+  contents: read
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  FORCE_FULL_SUITE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stabilize/') || contains(github.event.pull_request.labels.*.name, 'ci-full')) }}
+  OM_BUILD_NODE_OPTIONS: --max-old-space-size=12288
+  OM_OPTIMISTIC_LOCK: all
+  SELF_SERVICE_ONBOARDING_ENABLED: "true"
+  OM_ENABLE_ENTERPRISE_MODULES: "true"
+  OM_ENABLE_ENTERPRISE_MODULES_SSO: "true"
+  OM_ENABLE_ENTERPRISE_MODULES_SECURITY: "true"
+  OM_ENABLE_ENTERPRISE_MODULES_AGENTS: "true"
+  OM_ENABLE_ENTERPRISE_MODULES_BACKUPS: "true"
+  OM_ENABLE_ENTERPRISE_MODULES_DATA_EXIT: "true"
+  TURBO_ENV_MODE: loose
+  NEXT_PUBLIC_DOCUMENTS_COLLAB_URL: ws://127.0.0.1:4101
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    needs: audit-scope
+    if: needs.audit-scope.outputs.draft != 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      skip_integration: ${{ steps.integration-scope.outputs.skip }}
+      affected_modules: ${{ steps.integration-scope.outputs.modules }}
+      area_modules: ${{ steps.integration-scope.outputs.area_modules }}
+      integration_specs: ${{ steps.integration-scope.outputs.specs }}
+      run_full_unit_tests: ${{ steps.integration-scope.outputs.run_full_unit_tests }}
+      run_typecheck: ${{ steps.integration-scope.outputs.run_typecheck }}
+      run_redis_tests: ${{ steps.integration-scope.outputs.run_redis_tests }}
+      run_markitdown: ${{ steps.integration-scope.outputs.run_markitdown }}
+      run_packed_kernel: ${{ steps.integration-scope.outputs.run_packed_kernel }}
+      run_ds_scaffold: ${{ steps.integration-scope.outputs.run_ds_scaffold }}
+      run_create_app_parity: ${{ steps.integration-scope.outputs.run_create_app_parity }}
+      run_documents_bundles: ${{ steps.integration-scope.outputs.run_documents_bundles }}
+      run_docker_build: ${{ steps.integration-scope.outputs.run_docker_build }}
+      run_auth_rate_limit: ${{ steps.integration-scope.outputs.run_auth_rate_limit }}
+      run_configs_omitted: ${{ steps.integration-scope.outputs.run_configs_omitted }}
+      shard_matrix: ${{ steps.shard-plan.outputs.shard_matrix || steps.integration-scope.outputs.shard_matrix }}
+      shard_assignments_sha: ${{ steps.shard-plan.outputs.assignments_sha }}
+      run_core_timezone: ${{ steps.job-scope.outputs.run_core_timezone }}
+      core_timezone_reason: ${{ steps.job-scope.outputs.core_timezone_reason }}
+      run_documents_multi_instance: ${{ steps.job-scope.outputs.run_documents_multi_instance }}
+      documents_multi_instance_reason: ${{ steps.job-scope.outputs.documents_multi_instance_reason }}
+      core_timezone_packages: ${{ steps.job-scope.outputs.core_timezone_packages }}
+      documents_multi_instance_packages: ${{ steps.job-scope.outputs.documents_multi_instance_packages }}
+    env:
+      OM_INTEGRATION_TEST: "true"
+      NEXT_PUBLIC_UMES_DEVTOOLS: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+      - name: Compute integration scope
+        id: integration-scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          export FULL_SHARDS='["1/15","2/15","3/15","4/15","5/15","6/15","7/15","8/15","9/15","10/15","11/15","12/15","13/15","14/15","15/15"]'
+          export SINGLE_SHARD='["none"]'
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "level=full" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "modules=" >> "$GITHUB_OUTPUT"
+            echo "area_modules=" >> "$GITHUB_OUTPUT"
+            echo "specs=" >> "$GITHUB_OUTPUT"
+            echo "shard_matrix=${FULL_SHARDS}" >> "$GITHUB_OUTPUT"
+            echo "run_full_unit_tests=true" >> "$GITHUB_OUTPUT"
+            echo "run_typecheck=true" >> "$GITHUB_OUTPUT"
+            echo "run_redis_tests=true" >> "$GITHUB_OUTPUT"
+            echo "run_markitdown=true" >> "$GITHUB_OUTPUT"
+            echo "run_packed_kernel=true" >> "$GITHUB_OUTPUT"
+            echo "run_ds_scaffold=true" >> "$GITHUB_OUTPUT"
+            echo "run_create_app_parity=true" >> "$GITHUB_OUTPUT"
+            echo "run_documents_bundles=true" >> "$GITHUB_OUTPUT"
+            echo "run_docker_build=true" >> "$GITHUB_OUTPUT"
+            echo "run_auth_rate_limit=true" >> "$GITHUB_OUTPUT"
+            echo "run_configs_omitted=true" >> "$GITHUB_OUTPUT"
+            echo "CI scope: full · ${EVENT_NAME} event" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          SCOPE_DIR="${RUNNER_TEMP}/ci-scope"
+          rm -rf "$SCOPE_DIR"
+          mkdir -p "$SCOPE_DIR"
+          RESOLVER_PATH=scripts/ci/resolve-ci-scope.mts
+          SCOPE_FILE_PATH=.github/ci-scope.json
+
+          git diff --name-only HEAD^1 HEAD > "$SCOPE_DIR/changed-files.txt"
+          gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq '.labels[].name' > "$SCOPE_DIR/labels.txt"
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          SCOPE_SOURCE="$BASE_SHA"
+          export SCOPE_SOURCE_NOTE=""
+          if ! git cat-file -e "${SCOPE_SOURCE}:${RESOLVER_PATH}" 2>/dev/null || ! git cat-file -e "${SCOPE_SOURCE}:${SCOPE_FILE_PATH}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
+            SCOPE_SOURCE=$(git rev-parse FETCH_HEAD)
+            SCOPE_SOURCE_NOTE=" · scope rules from ${DEFAULT_BRANCH} (base ${BASE_REF} predates them)"
+          fi
+          git show "${SCOPE_SOURCE}:${RESOLVER_PATH}" > "$SCOPE_DIR/resolve-ci-scope.mts"
+          git show "${SCOPE_SOURCE}:${SCOPE_FILE_PATH}" > "$SCOPE_DIR/ci-scope.json"
+
+          cat > "$SCOPE_DIR/run.mjs" <<'DRIVER'
+          import fs from 'node:fs'
+          import path from 'node:path'
+          import * as resolver from './resolve-ci-scope.mts'
+
+          const env = process.env
+          const read = (name) => fs.readFileSync(path.join(import.meta.dirname, name), 'utf8')
+          const lines = (name) => read(name).split('\n').filter((line) => line.length > 0)
+          const writeSummary = (text) => {
+            const line = `CI scope: ${text.replace(/\s+/g, ' ')}${env.SCOPE_SOURCE_NOTE ?? ''}`
+            console.log(line)
+            fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${line}\n`)
+          }
+
+          try {
+            const config = resolver.parseCiScopeConfig(JSON.parse(read('ci-scope.json')))
+            const changedFiles = lines('changed-files.txt')
+            const result = resolver.resolveCiScope({
+              event: 'pull_request',
+              changedFiles,
+              labels: lines('labels.txt'),
+              headRef: env.HEAD_REF ?? '',
+              baseRef: env.BASE_REF ?? '',
+              isFork: env.HEAD_REPO !== env.REPOSITORY,
+            }, config)
+            const areaModules = Array.isArray(result.areaModules) ? result.areaModules : []
+            const resolvedSpecs = Array.isArray(result.integrationSpecs) ? result.integrationSpecs : []
+            const existingSpecs = resolvedSpecs.filter((specPath) => fs.existsSync(specPath))
+            let skip = result.skipIntegration
+            let summary = result.summary
+            if (resolvedSpecs.length > 0 && existingSpecs.length === 0) {
+              skip = true
+              summary = `${result.level} · no integration tests (all changed specs were deleted)`
+            }
+            const stepScope = typeof resolver.resolveStepScope === 'function'
+              ? resolver.resolveStepScope({
+                  level: result.level,
+                  changedFiles,
+                  changedModules: Array.isArray(result.changedModules) ? result.changedModules : [],
+                  areaModules,
+                  integrationSpecs: existingSpecs,
+                  reasons: Array.isArray(result.reasons) ? result.reasons : undefined,
+                }, config)
+              : {
+                  runFullUnitTests: true,
+                  runTypecheck: true,
+                  runRedisTests: true,
+                  runMarkitdown: true,
+                  runPackedKernel: true,
+                  runDsScaffold: true,
+                  runCreateAppParity: true,
+                  runDocumentsBundles: true,
+                  runDockerBuild: true,
+                  runAuthRateLimit: true,
+                  runConfigsOmitted: true,
+                }
+            const full = !skip && result.modules.length === 0 && existingSpecs.length === 0
+            fs.appendFileSync(env.GITHUB_OUTPUT, [
+              `level=${result.level}`,
+              `skip=${skip}`,
+              `modules=${result.modules.join(',')}`,
+              `area_modules=${areaModules.join(',')}`,
+              `specs=${existingSpecs.join(',')}`,
+              `shard_matrix=${full ? env.FULL_SHARDS : env.SINGLE_SHARD}`,
+              `run_full_unit_tests=${stepScope.runFullUnitTests}`,
+              `run_typecheck=${stepScope.runTypecheck}`,
+              `run_redis_tests=${stepScope.runRedisTests}`,
+              `run_markitdown=${stepScope.runMarkitdown}`,
+              `run_packed_kernel=${stepScope.runPackedKernel}`,
+              `run_ds_scaffold=${stepScope.runDsScaffold}`,
+              `run_create_app_parity=${stepScope.runCreateAppParity}`,
+              `run_documents_bundles=${stepScope.runDocumentsBundles}`,
+              `run_docker_build=${stepScope.runDockerBuild}`,
+              `run_auth_rate_limit=${stepScope.runAuthRateLimit}`,
+              `run_configs_omitted=${stepScope.runConfigsOmitted}`,
+            ].join('\n') + '\n')
+            writeSummary(summary)
+          } catch (error) {
+            if (!(error instanceof resolver.CiScopeError)) throw error
+            console.log(`::error title=CI scope::${error.message}`)
+            writeSummary(`error · ${error.message}`)
+            process.exit(1)
+          }
+          DRIVER
+          node "$SCOPE_DIR/run.mjs"
+      - name: Compute package-scoped job scope
+        id: job-scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCOPE_LEVEL: ${{ steps.integration-scope.outputs.level }}
+          SCOPE_AREA_MODULES: ${{ steps.integration-scope.outputs.area_modules }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "Package-scoped jobs: all run · ${EVENT_NAME} event" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          SCOPE_DIR="${RUNNER_TEMP}/ci-scope"
+          cat > "$SCOPE_DIR/job-scope.mjs" <<'DRIVER'
+          import { execFileSync } from 'node:child_process'
+          import fs from 'node:fs'
+
+          const env = process.env
+          const read = (name) => fs.readFileSync(new URL(name, import.meta.url), 'utf8')
+          const report = (text) => {
+            console.log(text)
+            fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${text}\n`)
+          }
+          const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+          const paths = (output) => output.split('\0').filter(Boolean)
+
+          const resolver = await import('./resolve-ci-scope.mts')
+          // changedWorkspaceFiles was added with the workspaces-aware resolveJobScope.
+          if (typeof resolver.resolveJobScope !== 'function' || typeof resolver.changedWorkspaceFiles !== 'function') {
+            report('Package-scoped jobs: all run · the base resolver predates direct workspace scoping')
+            process.exit(0)
+          }
+          const config = resolver.parseCiScopeConfig(JSON.parse(read('ci-scope.json')))
+          const level = env.SCOPE_LEVEL
+          if (level !== config.default && !config.levels.includes(`ci-${level}`)) {
+            report('Package-scoped jobs: all run · integration scope level unavailable')
+            process.exit(0)
+          }
+
+          const areaModules = (env.SCOPE_AREA_MODULES ?? '').split(',').filter(Boolean)
+          const workspaceManifest = /^(apps|packages)\/[^/]+\/package\.json$/
+          let changedFiles, basePaths, workspaces
+          try {
+            changedFiles = paths(git('diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD', '--'))
+            const workspacePaths = paths(git('ls-tree', '-d', '--name-only', '-z', 'HEAD^1', '--', 'apps/', 'packages/'))
+            const manifests = workspacePaths.map((workspace) => `${workspace}/package.json`)
+            const moduleDirectories = areaModules.length > 0
+              ? workspacePaths.map((workspace) => `${workspace}/src/modules/`)
+              : []
+            basePaths = new Set(paths(git('ls-tree', '--name-only', '-z', 'HEAD^1', '--', ...manifests, ...moduleDirectories)))
+            workspaces = workspacePaths
+              .filter((workspace) => basePaths.has(`${workspace}/package.json`))
+              .map((workspace) => ({ name: JSON.parse(git('show', `HEAD^1:${workspace}/package.json`)).name, path: workspace }))
+          } catch {
+            report('Package-scoped jobs: all run · Git scope data unavailable')
+            process.exit(0)
+          }
+          if (workspaces.length === 0 ||
+              workspaces.some(({ name }) => typeof name !== 'string' || name.length === 0) ||
+              changedFiles.some((file) => workspaceManifest.test(file) && !basePaths.has(file))) {
+            report('Package-scoped jobs: all run · base workspace metadata incomplete')
+            process.exit(0)
+          }
+
+          const areaPackages = workspaces
+            .filter((workspace) => areaModules.some((moduleId) => basePaths.has(`${workspace.path}/src/modules/${moduleId}`)))
+            .map((workspace) => workspace.name)
+          const decisions = resolver.resolveJobScope({
+            level,
+            changedFiles,
+            affectedPackages: [],
+            areaModules,
+            workspaces,
+            areaPackages,
+          }, config)
+          const outputs = []
+          for (const [jobId, decision] of Object.entries(decisions)) {
+            const key = jobId.replaceAll('-', '_')
+            const packages = Array.isArray(decision.packages) ? decision.packages.join(',') : 'all'
+            outputs.push(`run_${key}=${decision.run}`, `${key}_reason=${decision.reason.replace(/\s+/g, ' ')}`, `${key}_packages=${packages}`)
+            report(`Package-scoped job ${jobId}: ${decision.run ? 'runs' : 'no-op'} · ${decision.reason}`)
+          }
+          fs.appendFileSync(env.GITHUB_OUTPUT, `${outputs.join('\n')}\n`)
+          DRIVER
+          node "$SCOPE_DIR/job-scope.mjs"
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Cache Yarn packages
+        uses: actions/cache@v6
+        with:
+          path: .yarn/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            packages/*/node_modules
+            apps/*/node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Cache Turbo build outputs
+        uses: actions/cache@v6
+        with:
+          path: .turbo
+          key: turbo-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ github.ref_name }}-
+            turbo-${{ runner.os }}-
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/yarn-retry-on-install-crash.sh" yarn install --immutable
+      - name: Read integration scope for shard planning
+        if: steps.integration-scope.outputs.skip != 'true'
+        env:
+          SCOPE_MODULES: ${{ steps.integration-scope.outputs.modules }}
+          SCOPE_SPECS: ${{ steps.integration-scope.outputs.specs }}
+          SCOPE_SHARD_MATRIX: ${{ steps.integration-scope.outputs.shard_matrix }}
+        run: |
+          {
+            echo "SCOPE_MODULES=$SCOPE_MODULES"
+            echo "SCOPE_SPECS=$SCOPE_SPECS"
+            echo "SCOPE_SHARD_MATRIX=$SCOPE_SHARD_MATRIX"
+          } >> "$GITHUB_ENV"
+      - name: Plan integration shards
+        id: shard-plan
+        if: steps.integration-scope.outputs.skip != 'true'
+        env: &a1
+          OM_DISABLE_EMAIL_DELIVERY: "0"
+          OM_ENABLE_TEST_CHANNEL_SEEDING: "true"
+          OM_ENABLE_TEST_OAUTH_GRANTS: "true"
+          SYSTEM_EMAIL_PROVIDER: __test_seed__
+          EMAIL_FROM: system@test-seed.local
+          NOTIFICATIONS_EMAIL_FROM: notifications@test-seed.local
+          ADMIN_EMAIL: admin@test-seed.local
+          OM_DOCUMENTS_COLLAB_INTEGRATION: "1"
+          DOCUMENTS_COLLAB_JWT_SECRET_V2: ci-documents-collaboration-v2-secret-32-bytes
+          JWT_SECRET: ci-ephemeral-test-jwt-secret-32-chars-min
+          OM_SECURITY_MFA_SETUP_SECRET: ci-ephemeral-test-mfa-setup-secret
+          OM_AUTH_SIGN_IN_DURABLE_EVENTS: "true"
+          FORMS_ENCRYPTION_MASTER_KEY: 63692d657068656d6572616c2d746573742d666f726d732d6d61737465722d31
+          OM_WEBHOOKS_ALLOW_PRIVATE_URLS: "1"
+          MOCK_INBOUND_WEBHOOK_SECRET: open-mercato-mock-dev-inbound-webhook-secret
+          OM_PUSH_FAKE_PROVIDERS: "1"
+          OM_SYNC_SHOPIFY_FAKE_API: "1"
+        run: |
+          ASSIGNMENTS_FILE="${RUNNER_TEMP:+$RUNNER_TEMP/shard-assignments.json}"
+          if [ -n "$SCOPE_SPECS" ]; then
+            echo 'shard_matrix=["1/1"]' >> "$GITHUB_OUTPUT"
+            echo "Integration shards: 1 shard (scoped specs) · specs ${SCOPE_SPECS}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "$SCOPE_MODULES" ]; then
+            if [ -n "$ASSIGNMENTS_FILE" ]; then
+              if node scripts/ci/plan-integration-shards.mts '' "$ASSIGNMENTS_FILE" >/dev/null && [ -s "$ASSIGNMENTS_FILE" ]; then
+                echo "assignments_sha=$(sha256sum "$ASSIGNMENTS_FILE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+            echo "shard_matrix=${SCOPE_SHARD_MATRIX}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if PLAN=$(node scripts/ci/plan-integration-shards.mts "$SCOPE_MODULES" "$ASSIGNMENTS_FILE") \
+            && MATRIX=$(node -e '
+                const matrix = JSON.parse(process.argv[1])?.matrix
+                const count = Array.isArray(matrix) ? matrix.length : 0
+                const valid = count >= 1 && count <= 15 && matrix.every((shard, index) => shard === `${index + 1}/${count}`)
+                if (!valid) process.exit(1)
+                process.stdout.write(JSON.stringify(matrix))
+              ' "$PLAN") \
+            && SUMMARY=$(node -e '
+                const plan = JSON.parse(process.argv[1])
+                const shardCount = JSON.parse(process.argv[2]).length
+                process.stdout.write(`${Number(plan.selected)} of ${Number(plan.total)} specs · ${shardCount} shard(s) at ~${Number(plan.specsPerShard)} specs/shard`)
+              ' "$PLAN" "$MATRIX"); then
+            if [ -n "$ASSIGNMENTS_FILE" ] && [ -s "$ASSIGNMENTS_FILE" ]; then
+              echo "assignments_sha=$(sha256sum "$ASSIGNMENTS_FILE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            MATRIX='["1/1"]'
+            SUMMARY="planner failed or returned an invalid plan, falling back to 1 shard"
+            echo "::warning title=Integration shards::${SUMMARY}"
+          fi
+          echo "shard_matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "Integration shards: ${SUMMARY} · modules ${SCOPE_MODULES}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload integration shard assignments
+        if: steps.shard-plan.outputs.assignments_sha != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-shard-assignments
+          path: ${{ runner.temp }}/shard-assignments.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Build packages
+        run: yarn build:packages
+        env:
+          TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+          TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
+      - name: Prepare generated modules
+        run: yarn generate
+      - name: Rebuild packages with generated files
+        run: yarn build:packages
+        env:
+          TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+          TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
+      - name: Build app
+        if: steps.integration-scope.outputs.skip != 'true'
+        run: yarn build:app
+      - name: Record integration build environment
+        if: steps.integration-scope.outputs.skip != 'true'
+        run: yarn mercato test record-build-env
+      - name: Check Documents bundle budgets
+        if: steps.integration-scope.outputs.skip != 'true' && steps.integration-scope.outputs.run_documents_bundles != 'false'
+        run: yarn documents:check-bundles
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-artifacts
+          path: |
+            packages/*/dist/
+            packages/*/generated/
+            apps/mercato/.mercato/generated/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Archive app build
+        if: steps.integration-scope.outputs.skip != 'true'
+        run: tar -czf app-build.tar.gz -C apps/mercato .mercato/next
+      - name: Upload app build
+        if: steps.integration-scope.outputs.skip != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-build
+          path: app-build.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+  audit-scope:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_run: ${{ steps.dependency-files.outputs.should_run }}
+      qa_batch: ${{ steps.dependency-files.outputs.qa_batch }}
+      draft: ${{ steps.draft.outputs.draft }}
+    steps:
+      - name: Detect draft pull request
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+          STABILIZATION_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'stabilize/') }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          DRAFT=false
+          if [ "${EVENT_DRAFT}" = "true" ]; then
+            DRAFT=$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq '.draft' 2>/dev/null || echo false)
+          fi
+          if [ "${STABILIZATION_PR}" = "true" ]; then
+            DRAFT=false
+          fi
+          if [ "${DRAFT}" = "true" ]; then
+            echo "Draft pull request: CI skipped. Mark it ready for review to run the checks." >> "$GITHUB_STEP_SUMMARY"
+          else
+            DRAFT=false
+          fi
+          echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
+      - name: Checkout repository
+        if: steps.draft.outputs.draft != 'true'
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Detect dependency file changes
+        if: steps.draft.outputs.draft != 'true'
+        id: dependency-files
+        shell: bash
+        env:
+          QA_BATCH_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'stabilize/qa-') }}
+        run: |
+          set -euo pipefail
+
+          echo "qa_batch=$QA_BATCH_PR" >> "$GITHUB_OUTPUT"
+          if [ "$QA_BATCH_PR" = "true" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # Diff against the merge commit's first parent, NOT the current tip of
+            # the base branch. The merge commit is frozen when the run is created,
+            # while the base branch keeps moving: diffing against a freshly fetched
+            # `origin/<base>` also reports every file the base branch changed since
+            # then, so a re-run of a UI-only PR after main bumped `yarn.lock`
+            # ran (and failed) the audit (#6753).
+            CHANGED=$(git diff --name-only HEAD^1 HEAD)
+          else
+            BEFORE="${{ github.event.before }}"
+
+            if [ -z "$BEFORE" ] || [[ "$BEFORE" =~ ^0+$ ]]; then
+              CHANGED=$(git diff-tree --no-commit-id --name-only -r HEAD)
+            else
+              git fetch --no-tags --depth=1 origin "$BEFORE" || true
+
+              if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                CHANGED=$(git diff --name-only "$BEFORE" HEAD)
+              else
+                CHANGED=$(git diff-tree --no-commit-id --name-only -r HEAD)
+              fi
+            fi
+          fi
+
+          DEPENDENCY_FILE_PATTERN='(^|/)package\.json$|(^|/)(yarn\.lock|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lock|bun\.lockb)$'
+
+          if printf '%s\n' "$CHANGED" | grep -Eq "$DEPENDENCY_FILE_PATTERN"; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: audit-scope
+    if: needs.audit-scope.outputs.should_run == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.audit-scope.outputs.qa_batch == 'true' && github.event.pull_request.head.sha || '' }}
+          fetch-depth: 2
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Cache Yarn packages
+        uses: actions/cache@v6
+        with:
+          path: .yarn/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            packages/*/node_modules
+            apps/*/node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/yarn-retry-on-install-crash.sh" yarn install --immutable
+      - name: Check for dead resolution keys
+        run: yarn check:resolutions
+      - name: Resolve audit baseline lockfile
+        if: needs.audit-scope.outputs.qa_batch != 'true'
+        id: audit-baseline
+        shell: bash
+        run: |
+          set -uo pipefail
+          BASELINE="$RUNNER_TEMP/baseline-yarn.lock"
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="HEAD^1"
+          else
+            BASE_REF="${{ github.event.before }}"
+            if [ -n "$BASE_REF" ] && ! [[ "$BASE_REF" =~ ^0+$ ]]; then
+              git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+            else
+              BASE_REF=""
+            fi
+          fi
+
+          if [ -n "$BASE_REF" ] && git show "$BASE_REF:yarn.lock" > "$BASELINE" 2>/dev/null; then
+            echo "args=--baseline $BASELINE" >> "$GITHUB_OUTPUT"
+            echo "Auditing against baseline yarn.lock from $BASE_REF."
+          else
+            echo "args=" >> "$GITHUB_OUTPUT"
+            echo "::notice::No baseline yarn.lock available — auditing strictly."
+          fi
+      - name: Audit dependencies for known CVEs
+        run: node scripts/audit-ci.mjs --severity high ${{ steps.audit-baseline.outputs.args }}
+  lint:
+    runs-on: ubuntu-latest
+    needs: audit-scope
+    if: needs.audit-scope.outputs.draft != 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Guard against deprecations without a removal version
+        run: node scripts/check-deprecations.mts
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Cache Yarn packages
+        uses: actions/cache@v6
+        with:
+          path: .yarn/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            packages/*/node_modules
+            apps/*/node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/yarn-retry-on-install-crash.sh" yarn install --immutable
+      - name: Guard against an empty lint task graph
+        run: yarn lint:check-graph
+      - name: Lint
+        run: yarn lint
+      - name: Guard against unmet peer dependencies in published packages
+        run: yarn packages:check-peer-deps
+      - name: Guard against raw console.* logging
+        run: yarn logger:check-console:ci
+      - name: Guard against client-side telemetry runtime reporting
+        run: yarn telemetry:check-client
+  integration-assignments:
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: needs.prepare.outputs.shard_assignments_sha != ''
+    outputs:
+      matrix: ${{ steps.manifest.outputs.matrix }}
+    steps:
+      - name: Download integration shard assignments
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: integration-shard-assignments
+      - name: Read verified shard assignments
+        id: manifest
+        env:
+          EXPECTED_SHA: ${{ needs.prepare.outputs.shard_assignments_sha }}
+          FALLBACK_MATRIX: ${{ needs.prepare.outputs.shard_matrix }}
+        run: |
+          if [ -s shard-assignments.json ] &&
+             ACTUAL_SHA=$(sha256sum shard-assignments.json) &&
+             [ "${ACTUAL_SHA%% *}" = "$EXPECTED_SHA" ] &&
+             MATRIX=$(jq -ce --argjson shards "$FALLBACK_MATRIX" '
+               select((.include | map(.shard)) == $shards and
+                 (.include | all(.specs | (type == "string" and length > 0))))
+             ' shard-assignments.json); then
+            echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Integration shard assignments unavailable or invalid; falling back to Playwright --shard."
+          fi
+      - name: Require the verified weighted manifest
+        if: steps.manifest.outputs.matrix == ''
+        run: |-
+          echo "::error::This verification requires a valid weighted manifest."
+          exit 1
+  ephemeral-integration:
+    name: ephemeral-integration (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    needs:
+      - prepare
+      - audit-scope
+      - audit
+      - lint
+      - integration-assignments
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.audit-scope.result == 'success' &&
+      (needs.audit.result == 'success' || needs.audit.result == 'skipped') &&
+      needs.lint.result == 'success' &&
+      needs.prepare.outputs.skip_integration != 'true'
+
+      && needs.integration-assignments.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON((needs.integration-assignments.result == 'success' && needs.integration-assignments.outputs.matrix) || format('{{"shard":{0}}}', needs.prepare.outputs.shard_matrix)) }}
+    env: *a1
+    steps:
+      - name: Compute shard metadata
+        id: shard-meta
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if ! [[ "$SHARD" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+            echo "::error title=Integration shards::invalid shard value"
+            exit 1
+          fi
+          INDEX="${SHARD%%/*}"
+          {
+            echo "artifact_name=integration-test-results-${INDEX}"
+            echo "shard=${SHARD}"
+            echo "shard_index=${INDEX}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Cache Yarn packages
+        uses: actions/cache@v6
+        with:
+          path: .yarn/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            packages/*/node_modules
+            apps/*/node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/yarn-retry-on-install-crash.sh" yarn install --immutable
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: build-artifacts
+      - name: Download app build
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+      - name: Extract app build
+        run: tar -xzf app-build.tar.gz -C apps/mercato/
+      - name: Setup Playwright Chromium
+        uses: ./.github/actions/setup-playwright
+      - name: Run ephemeral integration tests with code coverage
+        env:
+          ENABLE_CRUD_API_CACHE: "true"
+          OM_INTEGRATION_APP_READY_TIMEOUT_SECONDS: "180"
+          OM_INTEGRATION_PREBUILT_ARTIFACTS: "1"
+          OM_INTEGRATION_MODULES: ${{ needs.prepare.outputs.affected_modules }}
+          OM_INTEGRATION_SPECS: ${{ needs.prepare.outputs.integration_specs }}
+          SHARD_SPECS: ${{ matrix.specs }}
+          SHARD: ${{ steps.shard-meta.outputs.shard }}
+        run: |
+          OM_INIT_SUPERADMIN_PASSWORD="$(node -e "process.stdout.write('aA1!' + require('node:crypto').randomBytes(32).toString('base64url'))")"
+          echo "::add-mask::$OM_INIT_SUPERADMIN_PASSWORD"
+          export OM_INIT_SUPERADMIN_PASSWORD
+          if [ -n "$SHARD_SPECS" ]; then
+            OM_INTEGRATION_SPECS="$SHARD_SPECS" yarn test:integration:coverage
+          else
+            yarn test:integration:coverage --shard "$SHARD"
+          fi
+      - name: Stage coverage for shard merge
+        if: always()
+        run: |
+          INDEX="${{ steps.shard-meta.outputs.shard_index }}"
+          DEST=".ai/qa/test-results/coverage-shard-${INDEX}/code"
+          mkdir -p "$DEST"
+          SRC=".ai/qa/test-results/coverage/code/coverage-summary.json"
+          if [ -f "$SRC" ]; then
+            cp "$SRC" "$DEST/coverage-summary.json"
+          fi
+      - name: Upload integration test artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.shard-meta.outputs.artifact_name }}
+          path: |
+            .ai/qa/test-results/html/
+            .ai/qa/test-results/artifacts/
+            .ai/qa/test-results/results.json
+            .ai/qa/test-results/coverage-shard-${{ steps.shard-meta.outputs.shard_index }}/
+          if-no-files-found: ignore
