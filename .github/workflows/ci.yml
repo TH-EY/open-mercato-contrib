@@ -1,4 +1,5 @@
 name: CI for Main & Release Lines
+# Exercise the full CI path for the benchmark control PR.
 permissions:
   contents: read
 
