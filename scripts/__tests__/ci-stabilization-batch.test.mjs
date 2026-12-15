@@ -9,8 +9,8 @@ const contributing = fs.readFileSync(new URL('../../CONTRIBUTING.md', import.met
 const approvedHead = 'a'.repeat(40)
 
 test('batch fix PRs get CI without adding stabilization branch push runs', () => {
-  assert.deepEqual(workflow.on.pull_request.branches, ['main', 'release/v*', 'feat/wms', 'stabilize/**'])
-  assert.deepEqual(workflow.on.push.branches, ['main', 'release/v*', 'feat/wms'])
+  assert.deepEqual(workflow.on.pull_request.branches, ['main', 'release/v*', 'feat/wms', 'stabilize/**', 'ci-bench/baseline-ubuntu'])
+  assert.deepEqual(workflow.on.push.branches, ['main', 'release/v*', 'feat/wms', 'ci-bench/baseline-ubuntu'])
   assert.deepEqual(workflow.on.pull_request.types, ['opened', 'synchronize', 'reopened', 'ready_for_review'])
 })
 
