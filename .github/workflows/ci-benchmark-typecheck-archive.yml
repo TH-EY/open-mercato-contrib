@@ -1,0 +1,176 @@
+name: CI benchmark - typecheck cache and app archive
+on:
+  push:
+    branches:
+      - ci-bench/typecheck-fast-archive-verify
+permissions:
+  contents: read
+  actions: read
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+jobs:
+  typecheck-seed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            packages/*/node_modules
+            apps/*/node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/yarn-retry-on-install-crash.sh" yarn install --immutable
+      - name: Restore Turbo typecheck cache
+        id: typecheck-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/turbo-typecheck
+          key: turbo-typecheck-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            turbo-typecheck-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-
+            turbo-typecheck-${{ runner.os }}-
+      - name: Run cold typecheck
+        shell: bash
+        env: &a1
+          TURBO_CACHE_DIR: ${{ runner.temp }}/turbo-typecheck
+        run: |-
+          yarn typecheck --filter=@open-mercato/cache-provider-kit --cache=local:rw | tee typecheck.log
+          grep -Eq 'Cached:[[:space:]]+0 cached, 1 total' typecheck.log
+      - name: Insert stale cache fixture
+        env: *a1
+        run: touch "$TURBO_CACHE_DIR/0000000000000000-meta.json" "$TURBO_CACHE_DIR/0000000000000000.tar.zst"
+      - name: Prune stale Turbo typecheck cache entries
+        shell: bash
+        env:
+          TURBO_CACHE_DIR: ${{ runner.temp }}/turbo-typecheck
+        run: |
+          if [ -d "$TURBO_CACHE_DIR" ]; then
+            yarn typecheck --dry=json | node -e '
+              const { readFileSync, readdirSync, unlinkSync } = require("node:fs");
+              const directory = process.env.TURBO_CACHE_DIR;
+              const { tasks } = JSON.parse(readFileSync(0, "utf8"));
+              const current = new Set(tasks.filter(({ command }) => command && command !== "<NONEXISTENT>").map(({ hash }) => hash));
+              if (!current.size) throw new Error("Typecheck task graph is empty");
+              for (const entry of readdirSync(directory, { withFileTypes: true })) {
+                const hash = /^([a-f0-9]{16})(?:-meta\.json|\.tar(?:\.zst)?)$/.exec(entry.name)?.[1];
+                if (entry.isFile() && hash && !current.has(hash)) unlinkSync(`${directory}/${entry.name}`);
+              }
+            '
+          fi
+      - name: Verify pruning
+        env: *a1
+        run: |-
+          test ! -e "$TURBO_CACHE_DIR/0000000000000000-meta.json"
+          test ! -e "$TURBO_CACHE_DIR/0000000000000000.tar.zst"
+      - name: Save Turbo typecheck cache
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/turbo-typecheck
+          key: ${{ steps.typecheck-cache.outputs.cache-primary-key }}
+  typecheck-warm:
+    runs-on: ubuntu-latest
+    needs: typecheck-seed
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            packages/*/node_modules
+            apps/*/node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/yarn-retry-on-install-crash.sh" yarn install --immutable
+      - name: Restore Turbo typecheck cache
+        id: typecheck-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/turbo-typecheck
+          key: turbo-typecheck-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            turbo-typecheck-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-
+            turbo-typecheck-${{ runner.os }}-
+      - name: Verify cache restore
+        env:
+          CACHE_HIT: ${{ steps.typecheck-cache.outputs.cache-hit }}
+        run: test "$CACHE_HIT" = true
+      - name: Run typecheck against restored cache
+        shell: bash
+        env: *a1
+        run: |-
+          yarn typecheck --filter=@open-mercato/cache-provider-kit --cache=local:rw | tee typecheck.log
+          grep -Eq 'Cached:[[:space:]]+1 cached, 1 total' typecheck.log
+  archive-round-trip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download previous benchmark app build
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          run-id: "49665731255"
+          github-token: ${{ github.token }}
+      - name: Unpack reference build
+        run: |-
+          mkdir -p apps/mercato
+          tar -xf app-build.tar.gz -C apps/mercato
+      - name: Archive app build with baseline gzip
+        run: /usr/bin/time -p tar -czf baseline.tar.gz -C apps/mercato .mercato/next
+      - name: Archive app build
+        shell: bash
+        run: /usr/bin/time -p bash -o pipefail -c "tar -cf - -C apps/mercato .mercato/next | zstd -T0 -q -o app-build.tar.zst"
+      - name: Move the reference directory aside
+        run: mv apps/mercato/.mercato/next reference-next
+      - name: Extract app build
+        run: /usr/bin/time -p tar -xf app-build.tar.zst -C apps/mercato/
+      - name: Verify archive round trip
+        run: |-
+          python3 - <<'PY'
+          from hashlib import file_digest
+          from pathlib import Path
+          def inventory(root):
+              entries = {}
+              for path in root.rglob("*"):
+                  value = None
+                  if path.is_symlink():
+                      value = str(path.readlink())
+                  elif path.is_file():
+                      with path.open("rb") as stream:
+                          value = file_digest(stream, "sha256").hexdigest()
+                  entries[str(path.relative_to(root))] = (path.lstat().st_mode, value)
+              return entries
+          original = inventory(Path("reference-next"))
+          restored = inventory(Path("apps/mercato/.mercato/next"))
+          assert original and original == restored
+          print(f"Verified {len(original)} entries including file hashes, modes and symlink targets")
+          PY
+      - name: Record archive sizes
+        run: wc -c baseline.tar.gz app-build.tar.zst
