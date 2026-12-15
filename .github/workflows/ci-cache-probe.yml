@@ -1,0 +1,42 @@
+name: CI benchmark cold and warm caches
+on:
+  push:
+    branches: [ci-bench/cache-probe]
+permissions:
+  contents: read
+env:
+  TURBO_ENV_MODE: loose
+  OM_BUILD_NODE_OPTIONS: --max-old-space-size=12288
+  OM_ENABLE_ENTERPRISE_MODULES: 'true'
+  OM_ENABLE_ENTERPRISE_MODULES_BACKUPS: 'true'
+  OM_ENABLE_ENTERPRISE_MODULES_DATA_EXIT: 'true'
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    env:
+      SEED_CACHE: 'true'
+    steps: &cache-probe-steps
+      - uses: actions/checkout@v7
+      - name: Setup Yarn dependencies
+        uses: ./.github/actions/setup-yarn-deps
+        with:
+          save-cache: ${{ env.SEED_CACHE }}
+          restore-turbo-cache: 'true'
+      - name: Lint
+        run: yarn lint
+      - name: Save Turbo lint cache
+        if: env.SEED_CACHE == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .turbo
+          key: turbo-lint-${{ runner.os }}-${{ github.sha }}
+      - name: Setup Playwright Chromium
+        uses: ./.github/actions/setup-playwright
+        with:
+          save-cache: ${{ env.SEED_CACHE }}
+  restore:
+    needs: seed
+    runs-on: ubuntu-latest
+    env:
+      SEED_CACHE: 'false'
+    steps: *cache-probe-steps
