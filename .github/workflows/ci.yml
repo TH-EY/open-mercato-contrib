@@ -99,6 +99,7 @@ on:
       - main
       - 'release/v*'
       - feat/wms
+      - ci-bench/baseline-ubuntu
   pull_request:
     # Ordinary drafts get no CI. Same-repository stabilize/* drafts run the full suite;
     # ready_for_review starts validation for every other PR when it is marked ready.
@@ -108,6 +109,7 @@ on:
       - 'release/v*'
       - feat/wms
       - 'stabilize/**'
+      - ci-bench/baseline-ubuntu
 
 # PR runs: a new push cancels the in-progress run, so only the latest commit is tested.
 # Branch pushes (main, release lines): never cancel a running suite. A full run takes about
