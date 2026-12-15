@@ -78,4 +78,5 @@ test('the workflow uses one verified matrix or falls back for all shards', (cont
     if (!shouldLoad) assert.match(result.stdout, /falling back to Playwright --shard/)
   }
   assert.match(workflow.jobs['ephemeral-integration'].strategy.matrix, /outputs\.matrix \|\|.*outputs\.shard_matrix/)
+  assert.equal(workflow.jobs['ephemeral-integration'].name, 'ephemeral-integration (${{ matrix.shard }})')
 })

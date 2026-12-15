@@ -1889,6 +1889,7 @@ jobs:
 
   # Every run uses an indexed matrix; merge-coverage combines the per-shard reports.
   ephemeral-integration:
+    name: ephemeral-integration (${{ matrix.shard }})
     runs-on: ubuntu-latest
     needs: [prepare, audit-scope, audit, lint, integration-assignments]
     if: |
