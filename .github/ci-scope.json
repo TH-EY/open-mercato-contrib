@@ -56,7 +56,9 @@
     "^packages/enterprise/src/lib/",
     "^packages/cli/src/lib/testing/",
     "^apps/mercato/src/(app|lib|components|layout\\.|page\\.)",
-    "^scripts/ci/test-configs-omitted\\.sh$"
+    "^scripts/ci/test-configs-omitted\\.sh$",
+    "^\\.ai/qa/tests/playwright\\.config\\.ts$",
+    "^scripts/ci/(plan-integration-shards\\.mts|integration-shard-weights\\.json)$"
   ],
   "docsOnly": [
     ".ai/specs/**/*.md",

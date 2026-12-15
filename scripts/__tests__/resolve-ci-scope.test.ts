@@ -137,7 +137,19 @@ test('fullSuitePatterns keep FULL_SUITE_PATTERN from the pre-resolver prepare jo
   assert.ok(match, 'FULL_SUITE_PATTERN not found in the frozen pre-resolver script')
   const legacyPatterns = match[1].split('|^').map((pattern, index) => (index === 0 ? pattern : `^${pattern}`))
   assert.deepEqual(config.fullSuitePatterns.slice(0, legacyPatterns.length), legacyPatterns)
-  assert.deepEqual(config.fullSuitePatterns.slice(legacyPatterns.length), ['^scripts/ci/test-configs-omitted\\.sh$'])
+  assert.deepEqual(config.fullSuitePatterns.slice(legacyPatterns.length), [
+    '^scripts/ci/test-configs-omitted\\.sh$',
+    '^\\.ai/qa/tests/playwright\\.config\\.ts$',
+    '^scripts/ci/(plan-integration-shards\\.mts|integration-shard-weights\\.json)$',
+  ])
+})
+
+test('shard selection and weight changes require the full integration suite', () => {
+  for (const file of ['.ai/qa/tests/playwright.config.ts', 'scripts/ci/plan-integration-shards.mts', 'scripts/ci/integration-shard-weights.json']) {
+    const result = resolve({ changedFiles: [file] })
+    assert.equal(result.level, 'full', file)
+    assert.equal(result.skipIntegration, false, file)
+  }
 })
 
 test('the prepare job no longer carries inline scope rules', () => {
@@ -1503,7 +1515,9 @@ export function resolveCiScope() {
 })
 
 test('shard-plan emits a single shard ["1/1"] when SCOPE_SPECS is non-empty', () => {
-  assert.equal(shardPlanStep.env.SCOPE_SPECS, '${{ steps.integration-scope.outputs.specs }}')
+  const inputs = workflow.jobs.prepare.steps.find((step) => step.name === 'Read integration scope for shard planning')
+  assert.equal(inputs?.env?.SCOPE_SPECS, '${{ steps.integration-scope.outputs.specs }}')
+  assert.match(inputs?.run ?? '', /echo "SCOPE_SPECS=\$SCOPE_SPECS"[\s\S]*>> "\$GITHUB_ENV"/)
   const spec = 'packages/core/src/modules/configs/__integration__/TC-CONF-011.spec.ts'
   const step = runShardPlanStep({ modules: 'configs', specs: spec })
   assert.equal(step.status, 0, step.stderr)
