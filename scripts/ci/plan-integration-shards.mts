@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  discoverIntegrationSpecFiles,
+  discoverMonorepoIntegrationSpecFiles,
   filterIntegrationSpecsForModules,
   parseIntegrationModuleList,
 } from '../../packages/cli/src/lib/testing/integration-discovery.ts'
@@ -54,11 +54,11 @@ export function assignIntegrationSpecs(specPaths: string[], count: number, durat
 
 export function planIntegrationShards(projectRoot: string, modulesValue: string | undefined, assignmentsFile?: string): ShardPlan {
   const modules = parseIntegrationModuleList(modulesValue)
-  const discovered = discoverIntegrationSpecFiles(projectRoot, path.join(projectRoot, '.ai', 'qa', 'tests', '__legacy_disabled__'))
+  const discovered = discoverMonorepoIntegrationSpecFiles(projectRoot)
   const total = discovered.length
   const selected = filterIntegrationSpecsForModules(discovered, modules)
   const count = modules.size === 0 ? FULL_SUITE_SHARD_COUNT : planShardCount(selected.length, total)
-  if (assignmentsFile) {
+  if (assignmentsFile && count > 1) {
     try {
       const { durationsMs } = JSON.parse(readFileSync(path.join(projectRoot, 'scripts', 'ci', 'integration-shard-weights.json'), 'utf8'))
       const assignments = assignIntegrationSpecs(selected.map((spec) => spec.path), count, durationsMs)

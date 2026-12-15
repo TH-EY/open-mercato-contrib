@@ -480,24 +480,81 @@ jobs:
         if: steps.nm-cache.outputs.cache-hit != 'true'
         run: bash "$GITHUB_WORKSPACE/scripts/ci/yarn-retry-on-install-crash.sh" yarn install --immutable
 
-      - name: Plan integration shards
-        # Sizes the ephemeral-integration matrix. Full-suite runs keep the 15 shards chosen above.
-        # A module-scoped PR gets n = ceil(selected / ceil(total / 15)) shards, clamped to [1, 15]:
-        # `selected` is what the OM_INTEGRATION_MODULES filter in .ai/qa/tests/playwright.config.ts
-        # keeps, counted with the same discovery and filter (scripts/ci/plan-integration-shards.mts),
-        # so a module-scoped shard carries about as many specs as a full-suite shard. Every run is
-        # sharded `i/n` (a tiny selection gets ["1/1"]), so shard 1 always exists and merge-coverage
-        # always has per-shard coverage to merge. If the planner fails, prints output that is not
-        # JSON, or plans anything but exactly ["1/n", …, "n/n"] with 1 <= n <= 15, the run falls
-        # back to one shard — the pre-sharding behaviour — rather than failing prepare.
-        # The planner comes from the PR checkout, unlike the resolver: it only decides how the
-        # already-selected specs are split, never which specs run.
-        id: shard-plan
+      - name: Read integration scope for shard planning
         if: steps.integration-scope.outputs.skip != 'true'
         env:
           SCOPE_MODULES: ${{ steps.integration-scope.outputs.modules }}
           SCOPE_SPECS: ${{ steps.integration-scope.outputs.specs }}
           SCOPE_SHARD_MATRIX: ${{ steps.integration-scope.outputs.shard_matrix }}
+        run: |
+          {
+            echo "SCOPE_MODULES=$SCOPE_MODULES"
+            echo "SCOPE_SPECS=$SCOPE_SPECS"
+            echo "SCOPE_SHARD_MATRIX=$SCOPE_SHARD_MATRIX"
+          } >> "$GITHUB_ENV"
+
+      - name: Plan integration shards
+        # Apply the same module and environment filters as Playwright. Full runs
+        # keep 15 shards; scoped runs use roughly the same number of specs per
+        # shard. Use Playwright's own selection if a weighted plan is unavailable.
+        id: shard-plan
+        if: steps.integration-scope.outputs.skip != 'true'
+        env: &integration-runtime
+          # OM_ENABLE_ENTERPRISE_MODULES{,_SSO,_SECURITY,_AGENTS,_BACKUPS,_DATA_EXIT} are set at the
+          # WORKFLOW level (top of this file), not here. They were job-level until
+          # the build/runtime split was found: `prepare` never saw them, so the app
+          # these shards boot was built without any enterprise module while this job
+          # still discovered the enterprise specs. Keeping a second copy here would
+          # re-create the two-sources-of-truth problem — read the workflow-level
+          # block before changing enterprise flags.
+          # SELF_SERVICE_ONBOARDING_ENABLED is workflow-level for the same reason.
+          OM_DISABLE_EMAIL_DELIVERY: '0'
+          OM_ENABLE_TEST_CHANNEL_SEEDING: 'true'
+          OM_ENABLE_TEST_OAUTH_GRANTS: 'true'
+          SYSTEM_EMAIL_PROVIDER: '__test_seed__'
+          EMAIL_FROM: 'system@test-seed.local'
+          NOTIFICATIONS_EMAIL_FROM: 'notifications@test-seed.local'
+          ADMIN_EMAIL: 'admin@test-seed.local'
+          # TC-DOCUMENTS-017 owns a disposable loopback collaboration sidecar on
+          # the same ephemeral database. The separate documents-multi-instance job
+          # proves the Redis-backed two-sidecar path.
+          # NEXT_PUBLIC_DOCUMENTS_COLLAB_URL is declared at workflow level so the
+          # reused `prepare` app build agrees with this runtime environment.
+          OM_DOCUMENTS_COLLAB_INTEGRATION: '1'
+          DOCUMENTS_COLLAB_JWT_SECRET_V2: 'ci-documents-collaboration-v2-secret-32-bytes'
+          JWT_SECRET: 'ci-ephemeral-test-jwt-secret-32-chars-min'
+          OM_SECURITY_MFA_SETUP_SECRET: 'ci-ephemeral-test-mfa-setup-secret'
+          OM_AUTH_SIGN_IN_DURABLE_EVENTS: 'true'
+          # The forms module refuses its DEV-ONLY deterministic KMS adapter under
+          # NODE_ENV=production, which is how the ephemeral harness runs the app.
+          # Without a master key `formsEncryptionService` does not resolve and every
+          # route that touches an encrypted payload answers a bare 500 — the whole
+          # public and portal runtime, the submissions inbox, revisions, audit,
+          # anonymize, export, PDF and analytics. Must decode to exactly 32 bytes.
+          FORMS_ENCRYPTION_MASTER_KEY: '63692d657068656d6572616c2d746573742d666f726d732d6d61737465722d31'
+          OM_WEBHOOKS_ALLOW_PRIVATE_URLS: '1'
+          # The mock inbound webhook adapter now requires a real HMAC-SHA256
+          # signature (#2707). The ephemeral harness spawns the app under
+          # NODE_ENV=production, which disables the adapter's dev-secret
+          # fallback, so the secret must be supplied explicitly here. Setting
+          # it at the job level reaches BOTH the spawned app process (which
+          # verifies the signature) and the Playwright runner (which signs the
+          # request) so TC-WEBHOOK-003 sees matching secrets. Mirrors the value
+          # used by snapshot.yml and the ephemeral harness default.
+          MOCK_INBOUND_WEBHOOK_SECRET: 'open-mercato-mock-dev-inbound-webhook-secret'
+          # Enables the OSS opt-in optimistic-locking guard from PR #1981.
+          # `OM_OPTIMISTIC_LOCK=all` (workflow-level env) auto-registers a
+          # generic reader for every CRUD entity (Phase 13). Required by
+          # TC-LOCK-OSS-001..003 (hand-wired readers) and TC-LOCK-OSS-004
+          # (generic reader path on customers.deal). Other tests are
+          # unaffected because the guard SKIPS when the request omits the
+          # `x-om-ext-optimistic-lock-expected-updated-at` header.
+          # OM_OPTIMISTIC_LOCK and OM_OPTIMISTIC_LOCK_DEBUG are set at the
+          # workflow level so both the build and the run-time stack agree.
+          # These also default to '1' in the ephemeral CLI. Declare them here so the
+          # manifest includes the same provider specs that Playwright can collect.
+          OM_PUSH_FAKE_PROVIDERS: '1'
+          OM_SYNC_SHOPIFY_FAKE_API: '1'
         run: |
           ASSIGNMENTS_FILE="${RUNNER_TEMP:+$RUNNER_TEMP/shard-assignments.json}"
           if [ -n "$SCOPE_SPECS" ]; then
@@ -1899,63 +1956,11 @@ jobs:
       needs.audit-scope.result == 'success' &&
       (needs.audit.result == 'success' || needs.audit.result == 'skipped') &&
       needs.lint.result == 'success' &&
-      (needs.integration-assignments.result == 'success' || needs.integration-assignments.result == 'skipped') &&
       needs.prepare.outputs.skip_integration != 'true'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.integration-assignments.outputs.matrix || format('{{"shard":{0}}}', needs.prepare.outputs.shard_matrix)) }}
-    env: &integration-runtime
-      # OM_ENABLE_ENTERPRISE_MODULES{,_SSO,_SECURITY,_AGENTS,_BACKUPS,_DATA_EXIT} are set at the
-      # WORKFLOW level (top of this file), not here. They were job-level until
-      # the build/runtime split was found: `prepare` never saw them, so the app
-      # these shards boot was built without any enterprise module while this job
-      # still discovered the enterprise specs. Keeping a second copy here would
-      # re-create the two-sources-of-truth problem — read the workflow-level
-      # block before changing enterprise flags.
-      # SELF_SERVICE_ONBOARDING_ENABLED is workflow-level for the same reason.
-      OM_DISABLE_EMAIL_DELIVERY: '0'
-      OM_ENABLE_TEST_CHANNEL_SEEDING: 'true'
-      OM_ENABLE_TEST_OAUTH_GRANTS: 'true'
-      SYSTEM_EMAIL_PROVIDER: '__test_seed__'
-      EMAIL_FROM: 'system@test-seed.local'
-      NOTIFICATIONS_EMAIL_FROM: 'notifications@test-seed.local'
-      ADMIN_EMAIL: 'admin@test-seed.local'
-      # TC-DOCUMENTS-017 owns a disposable loopback collaboration sidecar on
-      # the same ephemeral database. The separate documents-multi-instance job
-      # proves the Redis-backed two-sidecar path.
-      # NEXT_PUBLIC_DOCUMENTS_COLLAB_URL is declared at workflow level so the
-      # reused `prepare` app build agrees with this runtime environment.
-      OM_DOCUMENTS_COLLAB_INTEGRATION: '1'
-      DOCUMENTS_COLLAB_JWT_SECRET_V2: 'ci-documents-collaboration-v2-secret-32-bytes'
-      JWT_SECRET: 'ci-ephemeral-test-jwt-secret-32-chars-min'
-      OM_SECURITY_MFA_SETUP_SECRET: 'ci-ephemeral-test-mfa-setup-secret'
-      OM_AUTH_SIGN_IN_DURABLE_EVENTS: 'true'
-      # The forms module refuses its DEV-ONLY deterministic KMS adapter under
-      # NODE_ENV=production, which is how the ephemeral harness runs the app.
-      # Without a master key `formsEncryptionService` does not resolve and every
-      # route that touches an encrypted payload answers a bare 500 — the whole
-      # public and portal runtime, the submissions inbox, revisions, audit,
-      # anonymize, export, PDF and analytics. Must decode to exactly 32 bytes.
-      FORMS_ENCRYPTION_MASTER_KEY: '63692d657068656d6572616c2d746573742d666f726d732d6d61737465722d31'
-      OM_WEBHOOKS_ALLOW_PRIVATE_URLS: '1'
-      # The mock inbound webhook adapter now requires a real HMAC-SHA256
-      # signature (#2707). The ephemeral harness spawns the app under
-      # NODE_ENV=production, which disables the adapter's dev-secret
-      # fallback, so the secret must be supplied explicitly here. Setting
-      # it at the job level reaches BOTH the spawned app process (which
-      # verifies the signature) and the Playwright runner (which signs the
-      # request) so TC-WEBHOOK-003 sees matching secrets. Mirrors the value
-      # used by snapshot.yml and the ephemeral harness default.
-      MOCK_INBOUND_WEBHOOK_SECRET: 'open-mercato-mock-dev-inbound-webhook-secret'
-      # Enables the OSS opt-in optimistic-locking guard from PR #1981.
-      # `OM_OPTIMISTIC_LOCK=all` (workflow-level env) auto-registers a
-      # generic reader for every CRUD entity (Phase 13). Required by
-      # TC-LOCK-OSS-001..003 (hand-wired readers) and TC-LOCK-OSS-004
-      # (generic reader path on customers.deal). Other tests are
-      # unaffected because the guard SKIPS when the request omits the
-      # `x-om-ext-optimistic-lock-expected-updated-at` header.
-      # OM_OPTIMISTIC_LOCK and OM_OPTIMISTIC_LOCK_DEBUG are set at the
-      # workflow level so both the build and the run-time stack agree.
+      matrix: ${{ fromJSON((needs.integration-assignments.result == 'success' && needs.integration-assignments.outputs.matrix) || format('{{"shard":{0}}}', needs.prepare.outputs.shard_matrix)) }}
+    env: *integration-runtime
     steps:
       - name: Compute shard metadata
         id: shard-meta
@@ -2182,14 +2187,23 @@ jobs:
       always() &&
       !cancelled() &&
       needs.prepare.result == 'success' &&
-      needs.test.result == 'success' &&
-      needs.documents-multi-instance.result == 'success' &&
-      needs.ephemeral-integration.result == 'success' &&
-      (needs.integration-profile-checks.result == 'success' ||
-       (needs.integration-profile-checks.result == 'skipped' &&
-        needs.prepare.outputs.run_auth_rate_limit == 'false' &&
-        needs.prepare.outputs.run_configs_omitted == 'false'))
+      needs.prepare.outputs.skip_integration != 'true' &&
+      (needs.integration-profile-checks.result == 'failure' ||
+       needs.integration-profile-checks.result == 'cancelled' ||
+       (needs.test.result == 'success' &&
+        needs.documents-multi-instance.result == 'success' &&
+        needs.ephemeral-integration.result == 'success'))
     steps:
+      - name: Require in-scope integration profile checks to pass
+        if: |
+          needs.integration-profile-checks.result != 'success' &&
+          (needs.integration-profile-checks.result != 'skipped' ||
+           needs.prepare.outputs.run_auth_rate_limit != 'false' ||
+           needs.prepare.outputs.run_configs_omitted != 'false')
+        run: |
+          echo "::error::The required integration profile checks did not pass."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
