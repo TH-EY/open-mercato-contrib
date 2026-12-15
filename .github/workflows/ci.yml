@@ -159,6 +159,7 @@ jobs:
       # shard-plan sizes the matrix; it is skipped (and the integration-scope value, never
       # consumed, takes over) only when integration is skipped altogether.
       shard_matrix: ${{ steps.shard-plan.outputs.shard_matrix || steps.integration-scope.outputs.shard_matrix }}
+      shard_assignments_sha: ${{ steps.shard-plan.outputs.assignments_sha }}
       # Package-scoped jobs (.github/ci-scope.json `packageScopedJobs`). Anything other than
       # 'false' (push events, a base resolver that predates job scoping) runs the job in full.
       run_core_timezone: ${{ steps.job-scope.outputs.run_core_timezone }}
@@ -498,16 +499,22 @@ jobs:
           SCOPE_SPECS: ${{ steps.integration-scope.outputs.specs }}
           SCOPE_SHARD_MATRIX: ${{ steps.integration-scope.outputs.shard_matrix }}
         run: |
+          ASSIGNMENTS_FILE="${RUNNER_TEMP:+$RUNNER_TEMP/shard-assignments.json}"
           if [ -n "$SCOPE_SPECS" ]; then
             echo 'shard_matrix=["1/1"]' >> "$GITHUB_OUTPUT"
             echo "Integration shards: 1 shard (scoped specs) · specs ${SCOPE_SPECS}" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [ -z "$SCOPE_MODULES" ]; then
+            if [ -n "$ASSIGNMENTS_FILE" ]; then
+              if node scripts/ci/plan-integration-shards.mts '' "$ASSIGNMENTS_FILE" >/dev/null && [ -s "$ASSIGNMENTS_FILE" ]; then
+                echo "assignments_sha=$(sha256sum "$ASSIGNMENTS_FILE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+              fi
+            fi
             echo "shard_matrix=${SCOPE_SHARD_MATRIX}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if PLAN=$(node scripts/ci/plan-integration-shards.mts "$SCOPE_MODULES") \
+          if PLAN=$(node scripts/ci/plan-integration-shards.mts "$SCOPE_MODULES" "$ASSIGNMENTS_FILE") \
             && MATRIX=$(node -e '
                 const matrix = JSON.parse(process.argv[1])?.matrix
                 const count = Array.isArray(matrix) ? matrix.length : 0
@@ -520,7 +527,9 @@ jobs:
                 const shardCount = JSON.parse(process.argv[2]).length
                 process.stdout.write(`${Number(plan.selected)} of ${Number(plan.total)} specs · ${shardCount} shard(s) at ~${Number(plan.specsPerShard)} specs/shard`)
               ' "$PLAN" "$MATRIX"); then
-            :
+            if [ -n "$ASSIGNMENTS_FILE" ] && [ -s "$ASSIGNMENTS_FILE" ]; then
+              echo "assignments_sha=$(sha256sum "$ASSIGNMENTS_FILE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            fi
           else
             MATRIX='["1/1"]'
             SUMMARY="planner failed or returned an invalid plan, falling back to 1 shard"
@@ -528,6 +537,16 @@ jobs:
           fi
           echo "shard_matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
           echo "Integration shards: ${SUMMARY} · modules ${SCOPE_MODULES}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload integration shard assignments
+        if: steps.shard-plan.outputs.assignments_sha != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-shard-assignments
+          path: ${{ runner.temp }}/shard-assignments.json
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Build packages
         # Always builds all packages — no filter. Turbo cache handles the speedup:
@@ -1836,10 +1855,42 @@ jobs:
   #         If no module-level code changed the job is skipped entirely.
   # On pushes to main and release/v*: 15 parallel shards run the full suite, cutting
   #         wall time from ~45 min to ~6 min.
-  # Every run is sharded `i/n`; merge-coverage combines the per-shard coverage reports.
+  # Resolve the assignment once so every shard uses the same scheduling method.
+  integration-assignments:
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: needs.prepare.outputs.shard_assignments_sha != ''
+    outputs:
+      matrix: ${{ steps.manifest.outputs.matrix }}
+    steps:
+      - name: Download integration shard assignments
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: integration-shard-assignments
+
+      - name: Read verified shard assignments
+        id: manifest
+        env:
+          EXPECTED_SHA: ${{ needs.prepare.outputs.shard_assignments_sha }}
+          FALLBACK_MATRIX: ${{ needs.prepare.outputs.shard_matrix }}
+        run: |
+          if [ -s shard-assignments.json ] &&
+             ACTUAL_SHA=$(sha256sum shard-assignments.json) &&
+             [ "${ACTUAL_SHA%% *}" = "$EXPECTED_SHA" ] &&
+             MATRIX=$(jq -ce --argjson shards "$FALLBACK_MATRIX" '
+               select((.include | map(.shard)) == $shards and
+                 (.include | all(.specs | (type == "string" and length > 0))))
+             ' shard-assignments.json); then
+            echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Integration shard assignments unavailable or invalid; falling back to Playwright --shard."
+          fi
+
+  # Every run uses an indexed matrix; merge-coverage combines the per-shard reports.
   ephemeral-integration:
     runs-on: ubuntu-latest
-    needs: [prepare, audit-scope, audit, lint]
+    needs: [prepare, audit-scope, audit, lint, integration-assignments]
     if: |
       always() &&
       !cancelled() &&
@@ -1847,11 +1898,11 @@ jobs:
       needs.audit-scope.result == 'success' &&
       (needs.audit.result == 'success' || needs.audit.result == 'skipped') &&
       needs.lint.result == 'success' &&
+      (needs.integration-assignments.result == 'success' || needs.integration-assignments.result == 'skipped') &&
       needs.prepare.outputs.skip_integration != 'true'
     strategy:
       fail-fast: false
-      matrix:
-        shard: ${{ fromJson(needs.prepare.outputs.shard_matrix) }}
+      matrix: ${{ fromJSON(needs.integration-assignments.outputs.matrix || format('{{"shard":{0}}}', needs.prepare.outputs.shard_matrix)) }}
     env: &integration-runtime
       # OM_ENABLE_ENTERPRISE_MODULES{,_SSO,_SECURITY,_AGENTS,_BACKUPS,_DATA_EXIT} are set at the
       # WORKFLOW level (top of this file), not here. They were job-level until
@@ -1991,12 +2042,17 @@ jobs:
           OM_INTEGRATION_PREBUILT_ARTIFACTS: '1'
           OM_INTEGRATION_MODULES: ${{ needs.prepare.outputs.affected_modules }}
           OM_INTEGRATION_SPECS: ${{ needs.prepare.outputs.integration_specs }}
+          SHARD_SPECS: ${{ matrix.specs }}
           SHARD: ${{ steps.shard-meta.outputs.shard }}
         run: |
           OM_INIT_SUPERADMIN_PASSWORD="$(node -e "process.stdout.write('aA1!' + require('node:crypto').randomBytes(32).toString('base64url'))")"
           echo "::add-mask::$OM_INIT_SUPERADMIN_PASSWORD"
           export OM_INIT_SUPERADMIN_PASSWORD
-          yarn test:integration:coverage --shard "$SHARD"
+          if [ -n "$SHARD_SPECS" ]; then
+            OM_INTEGRATION_SPECS="$SHARD_SPECS" yarn test:integration:coverage
+          else
+            yarn test:integration:coverage --shard "$SHARD"
+          fi
 
       - name: Stage coverage for shard merge
         # Copies the per-shard summary to a named subdirectory so merge-coverage
