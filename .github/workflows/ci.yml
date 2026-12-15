@@ -130,7 +130,7 @@ jobs:
   #                      Only uploaded when integration tests will actually run;
   #                      skipped for CI/docs-only PRs to save ~2 min.
   prepare:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: audit-scope
     if: needs.audit-scope.outputs.draft != 'true'
     permissions:
@@ -612,7 +612,7 @@ jobs:
   # instead of re-publishing draft results. Same-repository stabilization drafts
   # run the full suite so fixes can be validated before requesting review.
   audit-scope:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
@@ -705,7 +705,7 @@ jobs:
   # Runs on QA batches and dependency changes. The daily audit also covers
   # advisories published against an unchanged dependency graph (#4479).
   audit:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: audit-scope
     if: needs.audit-scope.outputs.should_run == 'true'
@@ -812,7 +812,7 @@ jobs:
   # in scope: excluding it left turbo with zero commands and a permanently green
   # no-op job (issue #4472).
   lint:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: audit-scope
     if: needs.audit-scope.outputs.draft != 'true'
     steps:
@@ -890,7 +890,7 @@ jobs:
   # reach main unnoticed. This job type-checks the workspace and runs the
   # production export.
   design-showcase:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: prepare
     steps:
       - name: Checkout repository
@@ -948,7 +948,7 @@ jobs:
   # native compiler has no JS API, so the parser's `typescript` import must be
   # redirected to `typescript-js`.
   ds-lint:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: audit-scope
     if: needs.audit-scope.outputs.draft != 'true'
     permissions:
@@ -1066,7 +1066,7 @@ jobs:
   # audit used to skip this job, which also reads as passing. It now runs and
   # fails at its first step instead. documents-multi-instance does the same.
   test:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: [prepare, audit-scope, audit, lint]
     if: |
       always() &&
@@ -1694,7 +1694,7 @@ jobs:
   # (OM_INTEGRATION_IN_PROCESS_WORKERS_REQUIRED) and re-checks the Playwright
   # report afterwards, so a silent skip can never pass.
   gateway-autopay-poller-integration:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [prepare, audit-scope, audit, lint]
     if: |
@@ -1836,7 +1836,7 @@ jobs:
   #         wall time from ~45 min to ~6 min.
   # Every run is sharded `i/n`; merge-coverage combines the per-shard coverage reports.
   ephemeral-integration:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: [prepare, audit-scope, audit, lint]
     if: |
       always() &&
@@ -2048,7 +2048,7 @@ jobs:
   # Downloads per-shard artifacts, merges coverage reports, writes the summary —
   # on PRs (module-scoped or full) and pushes alike. Skipped with integration.
   merge-coverage:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: [prepare, test, documents-multi-instance, ephemeral-integration]
     if: |
       always() &&
@@ -2134,7 +2134,7 @@ jobs:
   # stabilize/*, ci-full, ci.yml edits). Other app code is covered
   # by the build and integration jobs; the post-merge push build still runs it.
   docker-build:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     needs: prepare
     # Only run on non-fork PRs and direct pushes (forks don't have access to GHA cache).
     # Gated by resolveStepScope's run_docker_build (fail-open != 'false').

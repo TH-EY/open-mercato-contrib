@@ -33,7 +33,7 @@ jobs:
         (!github.event.pull_request.draft || github.event.action == 'labeled' || github.event.action == 'synchronize') &&
         ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'human-triage-accepted')
       }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:

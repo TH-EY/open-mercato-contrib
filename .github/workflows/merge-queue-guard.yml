@@ -34,7 +34,7 @@ jobs:
     if: >-
       ${{ !github.event.repository.fork &&
       contains(fromJSON('["merge-queue","qa-failed","changes-requested","blocked","do-not-merge"]'), github.event.label.name) }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: release-automation
 

@@ -64,7 +64,7 @@ jobs:
   # matrix when nothing is in scope, which skips the mutate job entirely rather
   # than reporting a synthetic score.
   scope:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
@@ -147,7 +147,7 @@ jobs:
   mutate:
     needs: scope
     if: needs.scope.outputs.has_work == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     # A large shared-package run projected 202 minutes including setup.
     timeout-minutes: 240
     # Advisory: a low score annotates the PR, it does not fail the check. Flipping
@@ -277,7 +277,7 @@ jobs:
       always() &&
       needs.scope.outputs.has_work == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     # Convenience surface only: the job summary is primary and needs no token. See
     # the per-job note at the top of this file.
     continue-on-error: true
